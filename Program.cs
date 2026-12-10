@@ -1,4 +1,5 @@
-﻿using System;
+using System;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Text;
@@ -29,16 +30,16 @@ namespace MoviePilot_V3
                 {
                     if (args.Length >= 2)
                     {
-                        RunCommandLine(args[1]);
+                        RunCommandLine(args[1], args);
                     }
                     else
                     {
-                        SendLinesToPanel("[ERROR] 缺少命令参数，用法: MoviePilot-V3 -c <start|stop|restart|update>");
+                        SendLinesToPanel("[ERROR] 缺少命令参数，用法: MoviePilot-V3 -c <start|stop|restart|update|autoupdate|selftest>");
                     }
                     return;
                 }
                 // 未知参数：提示后退出，不启动面板
-                SendLinesToPanel("[ERROR] 未知参数: " + args[0] + "（支持: -c start / stop / restart / update）");
+                SendLinesToPanel("[ERROR] 未知参数: " + args[0] + "（支持: -c start / stop / restart / update / autoupdate）");
                 return;
             }
 
@@ -57,11 +58,43 @@ namespace MoviePilot_V3
             // （平层布局，已存在不覆盖）
             BundledResources.Deploy();
 
+            // 上次异常退出可能留下分段下载的临时分片，启动时顺手清掉（只有本程序会产生这类文件）
+            EnvironmentSetup.CleanupPartialDownloads();
+
+            // 界面框架：默认 WPF 控制台（GPU 合成、DPI 自适应、虚拟化日志）；
+            // 需要旧的 WinForms 界面时用 -ui winforms 启动；WPF 起不来（极端环境）自动退回 WinForms
+            bool preferLegacyUi = false;
+            if (args != null)
+            {
+                for (int i = 0; i < args.Length - 1; i++)
+                {
+                    if (string.Equals(args[i], "-ui", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(args[i + 1], "winforms", StringComparison.OrdinalIgnoreCase))
+                    {
+                        preferLegacyUi = true;
+                    }
+                }
+            }
+
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
             try
             {
+                if (!preferLegacyUi)
+                {
+                    try
+                    {
+                        System.Windows.Application wpfApp = new System.Windows.Application();
+                        wpfApp.ShutdownMode = System.Windows.ShutdownMode.OnMainWindowClose;
+                        wpfApp.Run(new WpfUi.ModernShell());
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine("WPF 界面启动失败，回退 WinForms: " + ex);
+                    }
+                }
                 Application.Run(new Form1());
             }
             finally
@@ -95,7 +128,7 @@ namespace MoviePilot_V3
         }
 
         /// 命令行模式：执行服务操作（update 与面板"检查MP更新"确认后的升级流程一致），日志实时发送到面板运行日志区。
-        private static void RunCommandLine(string command)
+        private static void RunCommandLine(string command, string[] args)
         {
             // 尝试连接面板日志管道；面板未运行时连接失败，日志转写文件（logs\cmd.log）
             StreamWriter pipeWriter = null;
@@ -173,8 +206,64 @@ namespace MoviePilot_V3
                             else { log.Error(message); }
                         });
                         break;
+                    case "autoupdate":
+                        // 定时任务用：有新版本才升级并重启服务，已是最新版本时直接退出（不重启服务）
+                        UpgradeService.AutoUpdate(log, (success, message) =>
+                        {
+                            if (success) { log.Info(message); }
+                            else { log.Error(message); }
+                        });
+                        break;
+                    case "installmedia":
+                        // 补装媒体工具：ffmpeg（约 188 MB）与 fpcalc（约 4 MB），不受 install_media_tools 开关影响
+                        EnvironmentSetup.InstallMediaTools(log);
+                        break;
+                    case "envcheck":
+                        // 只读检查运行环境：组件是否齐、占多少空间、代码与虚拟环境状态；不下载任何东西
+                        {
+                            string report = EnvironmentSetup.DescribeComponents();
+                            foreach (string line in report.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                            {
+                                log.Info(line);
+                            }
+                            break;
+                        }
+                    case "selftest":
+                        // 自检：逐段计时状态查询热路径并断言，同时把报告写入 logs\selftest.txt
+                        {
+                            string report;
+                            int failed = SelfTest.Run(log, out report);
+                            try
+                            {
+                                Directory.CreateDirectory(AppConfig.LOGS_DIR);
+                                File.WriteAllText(Path.Combine(AppConfig.LOGS_DIR, "selftest.txt"), report, new UTF8Encoding(false));
+                            }
+                            catch
+                            {
+                                // 写盘失败不影响自检结论
+                            }
+                            log.Info("自检结束：失败 " + failed + " 项（报告已写入 logs\\selftest.txt）");
+                            break;
+                        }
+                    case "shot":
+                        // 界面截图：无窗口渲染 WPF 控制台到 PNG（文档配图 / 改动前后对比用）
+                        {
+                            string path = args != null && args.Length >= 3
+                                ? args[2]
+                                : Path.Combine(AppConfig.LOGS_DIR, "ui-shot.png");
+                            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path)));
+                            System.Windows.Application app = new System.Windows.Application();
+                            app.ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown;
+                            WpfUi.ModernShell shell = new WpfUi.ModernShell();
+                            shell.Opacity = 0;
+                            shell.RenderToPng(path, 1180, 780);
+                            shell.Close();
+                            app.Shutdown();
+                            log.Info("界面截图已保存: " + path);
+                            break;
+                        }
                     default:
-                        log.Warn("未知命令: " + command + "（支持: start / stop / restart / update）");
+                        log.Warn("未知命令: " + command + "（支持: start / stop / restart / update / autoupdate / selftest / shot）");
                         break;
                 }
             }
@@ -212,3 +301,7 @@ namespace MoviePilot_V3
         }
     }
 }
+
+
+
+

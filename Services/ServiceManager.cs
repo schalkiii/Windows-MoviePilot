@@ -31,6 +31,36 @@ namespace MoviePilot_V3.Services
         private static int launchedBackendPid;
         private static readonly object BackendPidLock = new object();
 
+        // 后端 PID 跟踪表：面板启动的后端、以及快照发现的匹配进程都记在这里。
+        // 状态轮询先用它做几十微秒的存活校验，绝大部分轮次不再枚举进程；
+        // 进程退出后自动剔除，后端由外部（网页端重启）拉起时再由快照重新发现。
+        private static readonly List<int> trackedBackendPids = new List<int>();
+
+        // 最近一次快照探测的统计（进程总数 / python 进程数 / 读不到信息的进程数），
+        // 只供 -c selftest 自检输出，不参与判断
+        internal static int LastProbeSnapshotProcesses;
+        internal static int LastProbePythonTotal;
+        internal static int LastProbeUnreadable;
+        internal static double LastProbeScanMs;
+
+        // 空结果节流：服务处于"停止"状态时，每轮都去枚举整张进程表没有意义
+        // （本机一次完整枚举约 20~45 毫秒，装了安全软件时更贵）。查到空结果后按
+        // 4 秒 → 8 秒 → 16 秒 → 30 秒 退避，任何已知的状态变化（启动/停止/用户刷新）
+        // 都会立刻清零，所以"后端由外部拉起"最多晚 30 秒被发现。
+        private static DateTime lastEmptyScanUtc = DateTime.MinValue;
+        private static int emptyScanBackoffMs = EmptyScanBackoffMinMs;
+        private const int EmptyScanBackoffMinMs = 4000;
+        private const int EmptyScanBackoffMaxMs = 30000;
+
+        /// <summary>
+        /// 让下一次状态查询立即重新枚举进程（启动/停止服务、用户手动刷新后调用）。
+        /// </summary>
+        public static void InvalidateBackendScan()
+        {
+            lastEmptyScanUtc = DateTime.MinValue;
+            emptyScanBackoffMs = EmptyScanBackoffMinMs;
+        }
+
         // 控制台 Ctrl 事件处理程序委托（收到 Ctrl+C / Ctrl+Break 时被系统回调）
         private delegate bool ConsoleCtrlHandlerDelegate(uint dwCtrlType);
 
@@ -64,21 +94,8 @@ namespace MoviePilot_V3.Services
             int pid = GetPidNum(processName);
             if (pid == 0) return false;
 
-            try
-            {
-                using (Process p = Process.GetProcessById(pid))
-                {
-                    return true;
-                }
-            }
-            catch (ArgumentException)
-            {
-                return false; // PID 对应的进程不存在
-            }
-            catch (InvalidOperationException)
-            {
-                return false; // 进程已退出
-            }
+            // 存活判断改用同步句柄等待 0 毫秒：不构造 Process 对象、不抛异常，约几十微秒
+            return ProcessProbe.IsAlive(pid);
         }
 
         private static int GetPidNum(string processName)
@@ -111,6 +128,130 @@ namespace MoviePilot_V3.Services
         /// 版本目录的 app\main.py）；结果经临时文件中转：脚本把数字 PID 逐行写入临时文件，
         /// 本进程等其退出后读取并秒删。不重定向输出流（避免定时查询频繁持有管道句柄）。
         private static List<int> GetBackendPythonPids()
+        {
+            List<int> result = new List<int>(2);
+
+            // 1) 跟踪表校验：面板启动的后端最稳定，正常运行时不会走到快照
+            List<int> tracked;
+            lock (BackendPidLock)
+            {
+                tracked = new List<int>(trackedBackendPids);
+            }
+            for (int i = 0; i < tracked.Count; i++)
+            {
+                if (IsTrackedBackendAlive(tracked[i]))
+                {
+                    result.Add(tracked[i]);
+                }
+            }
+            if (result.Count > 0) return result;
+            if (tracked.Count > 0)
+            {
+                // 跟踪的进程都已退出（后端崩溃或用户手动结束）：清表后重新发现
+                lock (BackendPidLock)
+                {
+                    trackedBackendPids.Clear();
+                }
+            }
+            else if (lastEmptyScanUtc != DateTime.MinValue &&
+                     (DateTime.UtcNow - lastEmptyScanUtc).TotalMilliseconds < emptyScanBackoffMs)
+            {
+                // 上一轮已经确认"没有后端在跑"，且还没到重新确认的时间：直接返回空
+                return result;
+            }
+
+            // 2) 快照发现：一次系统调用拿到全部进程名（本机约 20 毫秒），
+            //    先用可执行文件路径做一次廉价筛查（µs 级），只有落在本版本 runtime 目录里的
+            //    python 才值得去读命令行——系统里其它应用的 python 在这一步就被排除
+            System.Diagnostics.Stopwatch scanWatch = System.Diagnostics.Stopwatch.StartNew();
+            Dictionary<int, string> names = ProcessProbe.SnapshotProcessNames();
+            int pythonTotal = 0;
+            int unreadable = 0;
+            LastProbeSnapshotProcesses = names.Count;
+            foreach (KeyValuePair<int, string> kv in names)
+            {
+                string exeName = kv.Value;
+                if (!exeName.Equals("python.exe", StringComparison.OrdinalIgnoreCase) &&
+                    !exeName.Equals("pythonw.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                pythonTotal++;
+                int pid = kv.Key;
+                string imagePath = ProcessProbe.TryGetImagePath(pid);
+                if (imagePath == null)
+                {
+                    unreadable++; // 连路径都读不到（提权进程）：留给第 3 级兜底确认
+                    continue;
+                }
+                if (!imagePath.StartsWith(AppConfig.BIN_DIR, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue; // 系统里其它 python：直接排除，不再读命令行
+                }
+                string cmd = ProcessProbe.TryGetCommandLine(pid);
+                if (IsBackendCommandLine(cmd))
+                {
+                    result.Add(pid); // 原查询的完整特征：runtime 下的 python + app\main.py 入口
+                }
+            }
+            if (result.Count > 0)
+            {
+                lock (BackendPidLock)
+                {
+                    for (int i = 0; i < result.Count; i++)
+                    {
+                        if (!trackedBackendPids.Contains(result[i])) trackedBackendPids.Add(result[i]);
+                    }
+                }
+                scanWatch.Stop();
+                LastProbeScanMs = scanWatch.Elapsed.TotalMilliseconds;
+                lastEmptyScanUtc = DateTime.MinValue;
+                emptyScanBackoffMs = EmptyScanBackoffMinMs;
+                return result;
+            }
+
+            // 3) 有 python 进程却一个都读不到命令行（典型是提权进程），才走原来那条慢通道
+            scanWatch.Stop();
+            LastProbeScanMs = scanWatch.Elapsed.TotalMilliseconds;
+            LastProbePythonTotal = pythonTotal;
+            LastProbeUnreadable = unreadable;
+            lastEmptyScanUtc = DateTime.UtcNow;
+            emptyScanBackoffMs = Math.Min(emptyScanBackoffMs * 2, EmptyScanBackoffMaxMs);
+            if (unreadable > 0)
+            {
+                return GetBackendPythonPidsViaPowerShell();
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// 命令行是否属于本面板的 Python 后端：必须是 app\main.py 入口（标准版与 freethreaded 版
+        /// 共用这条规则，可执行文件路径已由调用方确认在 runtime 目录下）。读不到命令行
+        /// （cmd 为 null）时按后端认可——此时路径已经证明是本版本的解释器。
+        /// </summary>
+        internal static bool IsBackendCommandLine(string cmd)
+        {
+            if (cmd == null) return true;
+            return cmd.IndexOf("app\\main.py", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>
+        /// 跟踪表中的 PID 是否仍是本面板的后端：先判存活，再确认可执行文件位于本版本 bin 目录
+        /// （防止 PID 复用后把别的进程当成后端）。
+        /// </summary>
+        private static bool IsTrackedBackendAlive(int pid)
+        {
+            if (!ProcessProbe.IsAlive(pid)) return false;
+            string path = ProcessProbe.TryGetImagePath(pid);
+            if (path == null) return false;
+            return path.StartsWith(AppConfig.BIN_DIR, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// 旧的查询通道：起一个 powershell.exe 子进程跑 Get-CimInstance 过滤命令行，结果经
+        /// 临时文件中转。单次约 0.8 秒，只在快照通道读不到命令行时兜底使用。
+        /// </summary>
+        private static List<int> GetBackendPythonPidsViaPowerShell()
         {
             List<int> pids = new List<int>();
             string tmpFile = Path.Combine(Path.GetTempPath(),
@@ -180,7 +321,10 @@ namespace MoviePilot_V3.Services
             lock (BackendPidLock)
             {
                 launchedBackendPid = pid;
+                if (pid > 0 && !trackedBackendPids.Contains(pid)) trackedBackendPids.Add(pid);
             }
+            // 状态已变（新后端起来了）：清掉空结果节流，下一轮状态查询立刻走跟踪表
+            InvalidateBackendScan();
         }
 
         /// 关机/重启场景的进程查询：WMI 进程内查询（不启动任何子进程，避免关机序列中
@@ -256,21 +400,18 @@ namespace MoviePilot_V3.Services
         /// 验证 PID 对应进程是否存在且为 python.exe（防 PID 复用误判）。
         private static bool IsPythonProcessAlive(int pid)
         {
-            try
-            {
-                using (Process p = Process.GetProcessById(pid))
-                {
-                    return "python".Equals(p.ProcessName, StringComparison.OrdinalIgnoreCase);
-                }
-            }
-            catch (ArgumentException)
-            {
-                return false; // 进程不存在
-            }
-            catch (InvalidOperationException)
-            {
-                return false; // 进程已退出
-            }
+            if (!ProcessProbe.IsAlive(pid)) return false;
+            string path = ProcessProbe.TryGetImagePath(pid);
+            if (path == null) return false;
+            return path.EndsWith("python.exe", StringComparison.OrdinalIgnoreCase) ||
+                   path.EndsWith("pythonw.exe", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// 取服务当前的 PID（没有运行返回 0），供界面显示"运行中 · PID xxxx"。
+        /// 走的是快通道（跟踪表校验，几微秒），可以在每次状态刷新里顺手调用。
+        public static int GetServicePid(string processName)
+        {
+            return GetPidNum(processName);
         }
 
         /// 采集各服务当前状态（Nginx / Python），供面板"服务状态"区显示：
@@ -291,6 +432,7 @@ namespace MoviePilot_V3.Services
         public static void StartServices(Action<string> log)
         {
             log.Info("正在启动服务...");
+            InvalidateBackendScan(); // 启动前状态必然变化，清掉"已知为空"的节流
 
             // 运行环境就绪检查（幂等：已安装时零下载）
             EnvironmentSetup.EnsureEnvironment(log);
@@ -395,11 +537,13 @@ namespace MoviePilot_V3.Services
         {
             log.Info("正在停止服务...");
 
+            InvalidateBackendScan(); // 停服务后状态必然变化，清掉节流让下一轮查询立刻生效
             RunTaskKill("nginx.exe", log, useWmi);
             log.Info("Nginx 已停止");
 
             RunTaskKill("python.exe", log, useWmi);
             log.Info("Python 已停止");
+            InvalidateBackendScan();
 
             // 清理 nginx 的 PID 文件（服务已退出，不残留状态记录）
             string nginxPid = GetPidFile("nginx");

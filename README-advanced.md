@@ -79,6 +79,15 @@ Debug 构建将 `Configuration` 改为 `Debug`，产物输出到 `bin\` 目录�
 | `status_monitor_sec` | `5` | 面板服务状态检测间隔（秒，3~600），检测 nginx / Python 进程是否存活（方式见下文「状态监控」） | **需重启面板** |
 | `start_minimized_to_tray` | `False` | 启动面板时直接驻留系统托盘（不显示主窗口） | **需重启面板** |
 | `auto_update_on_start` | `False` | 面板启动时自动检查官方更新（有新版本自动升级并重启服务） | **需重启面板** |
+| `auto_update_periodic` | `False` | 定时检查官方更新：面板运行期间按间隔检查，发现新版自动升级并重启服务（详见下文「定时自动更新」） | **保存即生效** |
+| `auto_update_interval_minutes` | `360` | 定时检查间隔（分钟，5~10080），默认 6 小时 | **保存即生效** |
+| `last_auto_update_time` | （空） | 上次定时检查的时间，由面板自动写入（用于计算下次检查时间，手工改可提前 / 延后触发） | 保存即生效 |
+| `github_mirror` | `auto` | GitHub 加速镜像：`auto`（按测速结果选用）/ `off`（官方直连）/ `gh-proxy` / `ghproxy` / `geekertao`（详见下文「加速镜像」） | **保存即生效**（下次下载 / git 操作时使用） |
+| `github_mirror_preferred` | （空） | GitHub 镜像测速结果，由「测速并选择」写入：镜像 id 或 `direct`（直连更快）；`auto` 模式据此决定实际用哪个 | **保存即生效** |
+| `pypi_mirror` | `auto` | Python 包镜像：`auto`（按测速结果）/ `off`（官方 PyPI）/ `aliyun` / `huawei` / `tuna` / `tencent` | **保存即生效**（下次安装依赖时使用） |
+| `pypi_mirror_preferred` | （空） | Python 包镜像测速结果，由「测速并选择」写入：镜像 id 或 `official`（官方源更快） | **保存即生效** |
+| `last_mirror_test_time` | （空） | 上次镜像测速时间（仅用于界面提示） | 保存即生效 |
+| `install_media_tools` | `True` | 首次安装时是否下载媒体工具 ffmpeg（约 188 MB）与 fpcalc（约 4 MB）。关掉可少下约 192 MB，之后用 `-c installmedia` 补装 | **保存即生效**（下次环境准备时使用） |
 | `force_update_resources` | `True` | 更新时（「立即升级版本」/「代码冲突时点我」）强制更新前端资源与后端认证 / 站点资源：即使版本号相同也重新下载覆盖（官方可能对同一版本号重新发布不同内容，详见下文「资源强制更新」） | 下次「立即升级版本」/「代码冲突时点我」时生效 |
 | `auto_start_services` | `False` | 面板启动时自动启动 nginx / Python 服务 | **需重启面板** |
 | `run_version` | `MoviePilot-V3` | 运行版本：标准版 `MoviePilot-V3`（默认）/ freethreaded 版 `MoviePilot-V3-T`（Python 免费线程版，详见下文「运行版本」） | **保存即生效**（下次启动服务时使用） |
@@ -149,6 +158,42 @@ Debug 构建将 `Configuration` 改为 `Debug`，产物输出到 `bin\` 目录�
 - **git 的代理**：git 本身不读取 Windows 系统代理，面板**每次使用 git 前**（环境准备 / 检查更新 / 升级 / 保存配置后）把当前代理写入 git 全局配置（`git config --global http.proxy`），关闭或未配置代理时自动清空——系统代理切换后 git 也自动跟随，无需手工操作
 - **Python 后端的代理注入**：启动后端时按当前代理向后端进程注入 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 环境变量（大小写同时注入），requests / httpx 等网络库自动走代理；同时注入 `NO_PROXY` **排除常规局域网地址**：本机回环（localhost、127.0.0.1、::1）与私有网段（10.0.0.0/8、172.16.0.0/12、192.168.0.0/16）及链路本地（169.254.0.0/16），保证后端访问本机与局域网内服务时不会被代理劫持
 
+### 加速镜像（github_mirror / pypi_mirror）
+
+国内直连 GitHub 与 PyPI 经常很慢，面板内置了两类加速镜像，在「配置」窗口的「GitHub 加速」「Python 包加速」两项选择，**默认「自动（用测速结果）」**：
+
+| 类别 | 可选镜像 | 作用范围 |
+|---|---|---|
+| GitHub 加速 | `gh-proxy`（gh-proxy.com）、`ghproxy`（ghproxy.net）、`geekertao`（ghfile.geekertao.top） | **GitHub 下载**（Git / Python / uv / fpcalc / FFmpeg / 前端 dist.zip / 站点资源 / 面板与后端版本包；nginx 来自 nginx.org，不经镜像）与 **git 操作**（克隆后端代码、拉取官方标签、拉取补丁） |
+| Python 包 | `aliyun`（阿里云）、`huawei`（华为云）、`tuna`（清华 TUNA）、`tencent`（腾讯云） | 装依赖时的 **pip**（`PIP_INDEX_URL`）与 **uv**（`UV_DEFAULT_INDEX` / `UV_INDEX_URL`） |
+
+**测速并选择**：点配置窗口右侧的「测速并选择」按钮，面板会对每个候选（**包含「直连 / 官方源」**）发一次真实请求——GitHub 探测官方 raw 上的 `version.py`，Python 包探测 PyPI 索引页——按**首个响应字节的耗时**排序，自动选最快的可用项，并把结果切到「自动」模式。测速结果会显示在弹窗里，点「确定」保存。
+
+几条实际行为（避免踩坑）：
+
+- **直连也可能是最快的**：网络本身通畅时测速会把「直连（官方）」选出来，此时面板不改写任何地址，与不加镜像时完全一致
+- **失败自动回落**：下载走镜像失败时自动改用官方直连重试（日志会打印「加速镜像下载失败，改为官方直连重试」）；装依赖走镜像失败时自动清掉镜像变量用官方源再装一次——**镜像挂掉不会导致升级 / 部署失败**
+- **git 只用支持 git 的镜像**：三个 GitHub 镜像均支持 `git clone` / `fetch` / `ls-remote`；镜像上 git 失败时同样自动回落官方地址（克隆失败会先清掉半成品目录再重试）
+- **不改写 GitHub API**：`api.github.com` 各类接口镜像不支持，始终保持直连
+- **与代理的关系**：镜像与代理互相独立。已经能稳定访问 GitHub 的代理环境，建议保持「直连」（测速会自动得出这个结论）；纯镜像环境（无代理）用镜像更稳
+
+### 定时自动更新（auto_update_periodic）
+
+勾选配置窗口的「定时检查MP更新（有更新自动升级并重启服务）」后，面板在运行期间会按「检查间隔」定时检查官方版本：
+
+1. 每 60 秒判断一次是否到点（到点时间 = `last_auto_update_time` + `auto_update_interval_minutes`），到点才真正拉取官方标签比对，避免频繁请求
+2. **只有检测到新版本才升级**：升级走与配置窗口「检查MP更新」确认后完全相同的流程（停止服务 → 更新代码与补丁 → 安装依赖 → 同步资源 → 重启服务），已是最新版本时**什么都不做**，不重启服务、不打断正在进行的下载与任务
+3. **服务未运行时不升级**：如果 MoviePilot 后端本来就没开（例如你主动停掉了），本次检查只记一条日志并跳过升级——自动流程不会把你停掉的服务重新拉起来
+4. **与其它流程互斥**：手动升级、修复运行环境、面板自更新、定时自动更新同一时刻只允许一个，宁可等下一个周期也不会并发改代码
+5. **结果可见**：写运行日志，并弹出托盘气泡（面板最小化到托盘时也能看到）；升级成功后右上角「MP 有新版本」提示自动撤销
+
+其它注意点：
+
+- 首次勾选该功能时，会从「当前时刻」开始计时，满一个间隔后才检查，不会刚一勾选就升级
+- 上次检查时间持久化在 `config\app.ini`，**面板重启不会重置节奏**；面板关了超过一个间隔再打开，会在启动后第一分钟内补做一次检查
+- 检查间隔范围 5 分钟 ~ 7 天（默认 360 分钟 = 6 小时）；配置窗口会显示「下次检查」时间
+- 不想让面板常驻时，可用命令行 + Windows 计划任务实现同样的效果，见下节 `-c autoupdate`
+
 ## 命令行用法
 
 面板托盘图标右键菜单与命令行均可控制服务，命令行方式适合脚本、计划任务调用：
@@ -160,13 +205,78 @@ MoviePilot-V3.exe -c start     # 启动服务（首次运行自动准备环境�
 MoviePilot-V3.exe -c stop      # 停止全部服务（优雅退出，超时强制结束）
 MoviePilot-V3.exe -c restart   # 重启服务（先确保环境就绪 → 停止 → 启动；纯重启，不检查更新）
 MoviePilot-V3.exe -c update   # 升级版本（与配置窗口「立即升级版本」一致：停止 → 更新代码与补丁 → 安装依赖 → 同步前端 → 重启服务）
+MoviePilot-V3.exe -c autoupdate   # 检测到官方新版本才升级并重启服务；已是最新版本时直接退出、不重启服务
+MoviePilot-V3.exe -c selftest  # 自检：逐段计时状态查询并断言，报告写到 logs\selftest.txt
+MoviePilot-V3.exe -c envcheck  # 只读体检：组件是否就绪、各占多少空间，不下载任何东西
+MoviePilot-V3.exe -c installmedia   # 补装媒体工具（ffmpeg / fpcalc），不受 install_media_tools 开关影响
+MoviePilot-V3.exe -c shot [路径]   # 把界面渲染成 PNG（默认 logs\ui-shot.png），用于文档配图或对比
+MoviePilot-V3.exe -ui winforms    # 用旧的 WinForms 界面启动（默认已是 WPF 控制台）
 ```
 
 - 命令执行日志：面板正在运行时实时显示在面板「运行日志」区；面板未运行时写入 `logs\cmd.log`
 - `-c` 后接未知命令、或首个参数不是 `-c` 时，提示支持的命令列表后退出
+- **autoupdate 适合做计划任务**：面板不必常驻，配合 Windows 任务计划程序每小时跑一次即可；没有新版本时会立刻退出（不重启服务），有新版本才走完整升级并重启服务
 - **restart 特例**：若后端配置 `server\config\app.env` 中设置了 `MOVIEPILOT_AUTO_UPDATE=release/dev`，`-c restart` 将先检查官方更新并升级（等效 Docker 容器重启自动更新），再启动服务
 - **面板交互**：托盘图标**左键单击**切换主窗口显示 / 隐藏（右键弹出菜单）；点击「重启服务」前会弹出**二次确认对话框**，防止误操作
 - 不带参数直接双击即打开可视化面板
+
+## 界面与性能（1.3.0）
+
+### 界面换成 WPF 控制台
+
+主窗口由 WinForms 换成 WPF（同样是 .NET Framework 4.8，不需要另装运行时）：左侧快捷操作与运行信息、中间三张状态卡（Nginx / Python 后端 / 加速与自动化）、下方虚拟化日志区（4000 条以上不卡）、托盘常驻与设置窗口保持原样。旧界面仍保留，`MoviePilot-V3.exe -ui winforms` 可切回；WPF 在某些受限环境起不来时会自动退回旧界面。
+
+设置窗口仍是原来的 WinForms 配置对话框（内含 GitHub 加速 / Python 包源 / 测速并选择 / 定时检查更新），从新界面侧栏「设置…」进入。
+
+### 状态查询不再起 PowerShell 子进程
+
+旧实现每次状态查询都起一个 `powershell.exe` 跑 `Get-CimInstance Win32_Process`，再借临时文件中转 PID，本机实测 **单次约 780 毫秒**；面板默认每 5 秒查一次，等于每小时约 720 次 × 0.78 秒 ≈ **9.4 分钟的纯等待 + 720 次进程创建**。
+
+新实现全部在进程内完成，三级通道按成本递增：
+
+1. **跟踪表校验**（面板自己启动的后端，或上次探测命中的 PID）：`OpenProcess` + 零等待存活判断 + 可执行文件路径校验，约 **6 微秒**；
+2. **整表快照**（`NtQuerySystemInformation`，一次系统调用）：仅在跟踪表为空时使用，本机约 **20 毫秒**，随后把命中的 PID 记入跟踪表；
+3. **PowerShell 兜底**：只有"确实有 python 进程但命令行读不到（提权进程）"时才走老通道，正常情况不会触发。
+
+服务处于停止状态时，空结果按 4 秒 → 8 秒 → 16 秒 → 30 秒退避，启动 / 停止 / 手动刷新会立刻清零，所以"后端由外部拉起"最多晚 30 秒被发现。
+
+本机实测（488~528 个进程、装有安全软件）：
+
+| 指标 | 旧实现 | 新实现 |
+| --- | --- | --- |
+| 单次状态查询 | 781.8 ms | 0.014 ~ 0.077 ms |
+| 每小时轮询总耗时（5 秒间隔） | ≈ 563 秒 | ≈ 0.05 秒（运行中）/ 约 1 秒（停止且退避到 30 秒） |
+| 每小时新建进程数 | 720 个 powershell.exe | 0 |
+| 冷发现（枚举整表，仅状态变化后一次） | 无此概念 | 约 20~40 ms |
+
+`-c selftest` 会在任意机器上复现这张表的测量过程，并断言"自身进程判定存活""命令行能读到""状态行齐全""IsRunning 与 GetStatus 结论一致""组件并发安装生效"等 15 项；返回非 0 退出码表示有失败项。
+
+### 1.2.1 的界面打磨与日志落盘
+
+状态卡补端口、跑起来时把 PID 写进副标题；页脚显示刷新间隔、定时升级状态和最近一次检查时刻；日志区加"打开日志目录"、空日志给提示语；托盘左键单击切换显示/隐藏；标题栏顶部加 2 像素渐变分隔线。
+
+界面日志现在同时写 `logs\panel-日期.log`（毫秒时间戳 + 等级），由 120 毫秒定时器批量刷盘，不逐行 I/O；崩溃或异常退出后能直接翻文件。冷启动到"控制台已就绪"实测 **951 毫秒**，运行 8 秒期间新建子进程 **0 个**。
+
+### 1.2.1 的组件并发安装
+
+旧流程按 Nginx → Git → Python → uv → fpcalc → ffmpeg 顺序逐个下载，六段网络等待相加。这些组件互不依赖，现在最多 3 个同时下，总耗时接近"最慢的一段"；单个失败只写一条日志，下次启动重试。自检里加了一条可复现断言：3 个各 300 毫秒的步骤并发跑，实测 **310 毫秒**。
+
+### 1.2.2 的排障命令与下载透明化
+
+- `MoviePilot-V3.exe -c envcheck`：只读检查 7 个组件是否就绪、各占多少空间，以及后端代码 / 虚拟环境 / 前端资源 / 当前镜像。不下载任何东西，实测 2.2 秒（目录体积扫描有 1.5 秒上限，超时会标注"实际更大"）。
+- 下载日志每 2 秒报一次进度（已下载 X / Y MB、百分比、当前速度），结束补一行"体积 / 用时 / 平均速度"。
+- 大文件（≥ 8 MB 且服务端支持 Range）改成 4 段并发下载，逐段校验长度后拼接；任一段失败自动退回单连接重下。
+- 面板启动时清掉上次异常退出残留的分片文件（实测残留 2 个 → 启动后 0 个）。
+
+本机实测（2026-12-10，上海）：GitHub 官方直连约 **0.60~0.90 MB/s**，4 路并发小样本 0.91 MB/s，uv 19.4 MB 分段下载 22.1 秒（0.9 MB/s）。这台机器的出口带宽约 1 MB/s 就是上限，多开连接不会变快——分段只在"单连接被限速、总量没跑满"的线路上有效。所以下载速度没有承诺提升 100 倍，那需要换线路。
+
+### 1.3.0 的首次安装体积分级
+
+ffmpeg（约 188 MB）和 fpcalc（约 4 MB）只在用转码、指纹识别时才需要。配置项 `install_media_tools` 改成 `False` 后，首次启动会跳过这两个组件并写一行日志说明，少下约 192 MB、少等几分钟；需要时执行 `MoviePilot-V3.exe -c installmedia` 随时补装，`-c envcheck` 也会显示当前是"会下载"还是"已跳过"。
+
+### 日志与绘制
+
+日志按批进入界面（WPF 侧 120 毫秒一批、单批最多 600 条），列表用虚拟化容器，滚动与追加都不再逐行重绘；托盘提示与命令行日志管道（`MoviePilotV3.PanelLog`）保持兼容。
 
 ## 补丁包说明（v3-rebase）
 
@@ -184,7 +294,8 @@ MoviePilot-V3.exe -c update   # 升级版本（与配置窗口「立即升级版
 
 - **立即升级**：配置窗口点击「立即升级版本」按钮
 - **启动时自动升级**：开启配置项「启动时更新版本」（`auto_update_on_start`），面板启动时自动检查并升级
-- **命令行升级**：`MoviePilot-V3.exe -c upgrade`
+- **定时自动升级**：开启配置项「定时检查MP更新」（`auto_update_periodic`），面板运行期间按间隔检查，有新版本自动升级并重启服务（详见上文「定时自动更新」）
+- **命令行升级**：`MoviePilot-V3.exe -c upgrade`（只看是否有新版本再决定是否升级：`-c autoupdate`）
 
 升级流程：停止服务 → 获取官方（jxxghp）最新版本标签并对比本地代码（本地历史包含官方标签即视为已最新）→ 有新版本则从官方拉取标签、重建 v3 分支并重新合入 v3-rebase 补丁 → 更新 Python 依赖 → 同步前端资源 → 重启服务。官方源无版本标签时回退为 `git pull` 更新。
 
@@ -230,6 +341,6 @@ MoviePilot-V3.exe -c update   # 升级版本（与配置窗口「立即升级版
 
 - **VirScan 多引擎在线扫描全部通过**：本程序未命中任何已知病毒签名
 - **VirusTotal 里的Microsoft引擎可能报 `Trojan:Win32/Wacatac.C!ml`，属于误报**：毒名后缀 `!ml` 表示该检测来自 Microsoft 的机器学习引擎——基于文件信誉对未知程序做模型评分，而非命中已知病毒特征库
-- **程序向外发送域名的请求**：全部网络请求仅限 **nginx 官网**（下载 [nginx](https://nginx.org/en/download.html)）、**GitHub 官网**（下载 **[Git](https://github.com/git-for-windows/git/releases/tag/v2.55.0.windows.4)**、**[Python](https://github.com/astral-sh/python-build-standalone/releases/tag/20260814)**、**[uv](https://github.com/astral-sh/uv/releases/tag/0.12.5)**、**[Chromaprint fpcalc](https://github.com/acoustid/chromaprint/releases/tag/v1.6.1)**、**[FFmpeg（BtbN 构建）](https://github.com/BtbN/FFmpeg-Builds/releases/tag/latest)**、**[MoviePilot](https://github.com/jxxghp/MoviePilot/releases)**、**[MoviePilot-Frontend](https://github.com/jxxghp/MoviePilot-Frontend)**、**[MoviePilot-Resources](https://github.com/jxxghp/MoviePilot-Resources)**、**[v3-rebase](https://github.com/developer-wlj/MoviePilot/tree/v3-rebase)**）与 **[v3-rebase 国内源](https://gitee.com/vueconfig/MoviePilot/tree/v3-rebase/)**，不包含其他第三方域名
+- **程序向外发送域名的请求**：全部网络请求仅限 **nginx 官网**（下载 [nginx](https://nginx.org/en/download.html)）、**GitHub 官网**（下载 **[Git](https://github.com/git-for-windows/git/releases/tag/v2.55.0.windows.4)**、**[Python](https://github.com/astral-sh/python-build-standalone/releases/tag/20260814)**、**[uv](https://github.com/astral-sh/uv/releases/tag/0.12.5)**、**[Chromaprint fpcalc](https://github.com/acoustid/chromaprint/releases/tag/v1.6.1)**、**[FFmpeg（BtbN 构建）](https://github.com/BtbN/FFmpeg-Builds/releases/tag/latest)**、**[MoviePilot](https://github.com/jxxghp/MoviePilot/releases)**、**[MoviePilot-Frontend](https://github.com/jxxghp/MoviePilot-Frontend)**、**[MoviePilot-Resources](https://github.com/jxxghp/MoviePilot-Resources)**、**[v3-rebase](https://github.com/developer-wlj/MoviePilot/tree/v3-rebase)**）与 **[v3-rebase 国内源](https://gitee.com/vueconfig/MoviePilot/tree/v3-rebase/)**，不包含其他第三方域名；启用加速镜像后会额外访问所选镜像域名（GitHub 加速：gh-proxy.com / ghproxy.net / ghfile.geekertao.top；Python 包：阿里云 / 华为云 / 清华 TUNA / 腾讯云），**默认「直连 / 官方源」时不会访问任何第三方镜像**
 - **代码已开源**：完整源码在本仓库，可自行编译复现，也可交给任意 AI 进行代码审查
 - **无数字签名证书**：本程序未购买数字签名证书，因此 Windows SmartScreen 与部分杀毒软件可能提示未知发布者；介意者请勿使用，或自行编译源码运行

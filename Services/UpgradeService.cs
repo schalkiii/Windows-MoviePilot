@@ -82,17 +82,17 @@ namespace MoviePilot_V3.Services
                 // （网络/代理异常）时回退克隆 v3 分支。--single-branch 只拉取目标提交链，
                 // 仓库更小、后续 fetch 更快
                 string latestTag, latestTagHash;
-                string cloneArgs = "clone --branch v3 --single-branch " + VersionRepo + " \"" + AppConfig.CurrentBackendDir + "\"";
+                string cloneArgs = "clone --branch v3 --single-branch {0} \"" + AppConfig.CurrentBackendDir + "\"";
                 if (GetOfficialLatestTag(gitExe, envPath, out latestTag, out latestTagHash, log))
                 {
                     log.Info("首次克隆使用官方最新标签 " + latestTag + ", 正在克隆...");
-                    cloneArgs = "clone --branch " + latestTag + " --single-branch " + VersionRepo + " \"" + AppConfig.CurrentBackendDir + "\"";
+                    cloneArgs = "clone --branch " + latestTag + " --single-branch {0} \"" + AppConfig.CurrentBackendDir + "\"";
                 }
                 else
                 {
                     return "未获取到官方版本标签，请检查网络或稍后重试。";
                 }
-                string cloneOutput = RunCommand(gitExe, cloneArgs, AppConfig.BASE_DIR, envPath);
+                string cloneOutput = CloneRepo(gitExe, cloneArgs, envPath, log);
                 if (!Directory.Exists(Path.Combine(AppConfig.CurrentBackendDir, ".git")))
                 {
                     return "克隆失败:\n" + cloneOutput;
@@ -128,6 +128,87 @@ namespace MoviePilot_V3.Services
                     AppConfig.CurrentBackendDir, envPath);
             }
             return null;
+        }
+
+        /// <summary>
+        /// 克隆官方仓库到后端目录：配置了支持 git 的 GitHub 加速镜像时先用镜像地址克隆，
+        /// 失败则清空半成品目录改用官方直连重试（镜像不可用不影响首次部署）。
+        /// argsFormat 中的 {0} 为仓库地址占位符。
+        /// </summary>
+        private static string CloneRepo(string gitExe, string argsFormat, string envPath, Action<string> log)
+        {
+            string mirrored = MirrorService.RewriteGitUrl(VersionRepo);
+            if (mirrored != null)
+            {
+                string output = RunCommand(gitExe, string.Format(argsFormat, mirrored), AppConfig.BASE_DIR, envPath);
+                if (Directory.Exists(Path.Combine(AppConfig.CurrentBackendDir, ".git")))
+                {
+                    MirrorService.GithubMirror mirror = MirrorService.ActiveGithubMirror();
+                    log.Info("已通过加速镜像克隆后端代码" + (mirror != null ? "（" + mirror.Name + "）" : ""));
+                    return output;
+                }
+                log.Warn("镜像克隆失败，清理残留后改用官方直连重试");
+                // 半成品目录会让直连重试报 "destination path already exists"：先删干净
+                TryDeleteDirectory(AppConfig.CurrentBackendDir);
+            }
+            return RunCommand(gitExe, string.Format(argsFormat, VersionRepo), AppConfig.BASE_DIR, envPath);
+        }
+
+        /// <summary>删除目录（失败重试 3 次，克隆残留可能还没释放文件锁）。</summary>
+        private static void TryDeleteDirectory(string dir)
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                try
+                {
+                    if (Directory.Exists(dir))
+                    {
+                        Directory.Delete(dir, true);
+                    }
+                    return;
+                }
+                catch
+                {
+                    Thread.Sleep(500);
+                }
+            }
+        }
+
+        /// <summary>
+        /// 执行带仓库地址的 git 命令：配置了 GitHub 加速镜像时先用镜像地址，失败（fatal / error）
+        /// 自动改用官方直连重试一次。argsFormat 中的 {0} 为仓库地址占位符。
+        /// 用于 ls-remote / fetch 这类可安全重试的命令。
+        /// </summary>
+        private static string RunGitWithRepoFallback(string gitExe, string repoUrl, string argsFormat,
+            string workingDir, string envPath, Action<string> log)
+        {
+            string mirrored = MirrorService.RewriteGitUrl(repoUrl);
+            if (mirrored == null)
+            {
+                return RunCommand(gitExe, string.Format(argsFormat, repoUrl), workingDir, envPath);
+            }
+            string output = RunCommand(gitExe, string.Format(argsFormat, mirrored), workingDir, envPath);
+            if (!IsGitFailure(output))
+            {
+                return output;
+            }
+            if (log != null)
+            {
+                MirrorService.GithubMirror mirror = MirrorService.ActiveGithubMirror();
+                log.Warn("镜像访问失败（" + (mirror != null ? mirror.Name : "加速镜像") + "），改用官方直连重试");
+            }
+            return RunCommand(gitExe, string.Format(argsFormat, repoUrl), workingDir, envPath);
+        }
+
+        /// <summary>git 命令输出是否代表失败（git 的错误统一带 fatal / error:）。</summary>
+        private static bool IsGitFailure(string output)
+        {
+            if (string.IsNullOrEmpty(output))
+            {
+                return false;
+            }
+            return output.IndexOf("fatal", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   output.IndexOf("error:", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         /// <summary>
@@ -239,6 +320,10 @@ namespace MoviePilot_V3.Services
         public static void Upgrade(Action<string> log, Action<bool, string> onFinished)
         {
             log.Info("开始升级版本...");
+            if (MirrorService.ActiveGithubMirror() != null || MirrorService.ActivePackageMirror() != null)
+            {
+                log.Info(MirrorService.DescribeActive());
+            }
 
             // 确保后端代码存在（首次克隆官方 v3 + 打补丁；已存在则同步远端）
             string codeError = EnsureCode(log);
@@ -551,8 +636,9 @@ namespace MoviePilot_V3.Services
             string fetchOutput = null;
             foreach (string pr in PatchRepos)
             {
-                fetchOutput = RunCommand(gitExe, "-C \"" + AppConfig.CurrentBackendDir + "\" fetch " + pr + " " + PatchBranch,
-                    AppConfig.CurrentBackendDir, envPath);
+                fetchOutput = RunGitWithRepoFallback(gitExe, pr,
+                    "-C \"" + AppConfig.CurrentBackendDir + "\" fetch {0} " + PatchBranch,
+                    AppConfig.CurrentBackendDir, envPath, log);
                 if (fetchOutput.IndexOf("fatal", StringComparison.OrdinalIgnoreCase) < 0)
                 {
                     break;
@@ -726,6 +812,44 @@ namespace MoviePilot_V3.Services
         }
 
         /// <summary>
+        /// 定时自动更新（面板的定时检查器 / 命令行 -c autoupdate 共用）：
+        /// 先检测当前运行版本相对官方最新标签是否落后，落后才走完整升级流程
+        /// （停止服务 → 更新代码与补丁 → 装依赖 → 同步资源 → 重启服务），不落后直接返回，
+        /// 不重启服务、不打断正在进行的下载与任务。
+        /// </summary>
+        /// <param name="log">日志回调（后台线程调用，调用方需自行封送）</param>
+        /// <param name="onFinished">流程结束回调：参数1 是否成功（无更新也算成功），参数2 提示信息</param>
+        public static void AutoUpdate(Action<string> log, Action<bool, string> onFinished)
+        {
+            log.Info("定时检查 MP 更新: 获取官方最新版本...");
+            bool hasNew;
+            try
+            {
+                hasNew = CheckNewMpVersion(log);
+            }
+            catch (Exception ex)
+            {
+                onFinished(false, "检查更新失败: " + ex.Message);
+                return;
+            }
+            if (!hasNew)
+            {
+                // CheckNewMpVersion 返回 false 有三种可能：已是最新 / 官方源暂时不可用 / 后端代码尚未部署，
+                // 提示里把三种情况都说清楚，避免误以为"检查成功且无更新"
+                bool ready = File.Exists(Path.Combine(AppConfig.GIT_CMD_DIR, "git.exe")) &&
+                             Directory.Exists(Path.Combine(AppConfig.CurrentBackendDir, ".git"));
+                string hint = ready
+                    ? "未检测到官方新版本（官方源不可用时也会如此），本次不升级"
+                    : "运行环境或后端代码尚未就绪，跳过本次自动更新";
+                log.Info(hint);
+                onFinished(true, hint);
+                return;
+            }
+            log.Info("检测到新版本，开始自动升级并重启服务...");
+            Upgrade(log, onFinished);
+        }
+
+        /// <summary>
         /// 检测当前运行版本的 MoviePilot 后端是否有官方新版本（仅检测不更新，供启动后的
         /// 右上角"MP有新版本"提示使用）：与"检查MP更新"按钮同一逻辑，直接复用
         /// CheckNewMpVersion（仅取是否更新，忽略失败原因与版本详情）。
@@ -802,7 +926,8 @@ namespace MoviePilot_V3.Services
             latestTag = null;
             latestTagHash = null;
             if (isPrintLog) log.Info("正在拉取官方标签...");
-            string lsRemote = RunCommand(gitExe, "ls-remote --tags " + VersionRepo, AppConfig.BASE_DIR, envPath);
+            // 配置了加速镜像时先走镜像（失败自动改官方直连重试）：标签列表请求体积小但很频繁
+            string lsRemote = RunGitWithRepoFallback(gitExe, VersionRepo, "ls-remote --tags {0}", AppConfig.BASE_DIR, envPath, log);
             Dictionary<string, string> tagCommits = new Dictionary<string, string>();
             foreach (string line in lsRemote.Split('\n'))
             {
@@ -855,8 +980,9 @@ namespace MoviePilot_V3.Services
         /// </summary>
         private static string RebuildV3FromTag(string gitExe, string envPath, string latestTag, string latestTagHash, Action<string> log)
         {
-            string fetchOutput = RunCommand(gitExe, "-C \"" + AppConfig.CurrentBackendDir + "\" fetch " + VersionRepo + " tag " + latestTag,
-                AppConfig.CurrentBackendDir, envPath);
+            string fetchOutput = RunGitWithRepoFallback(gitExe, VersionRepo,
+                "-C \"" + AppConfig.CurrentBackendDir + "\" fetch {0} tag " + latestTag,
+                AppConfig.CurrentBackendDir, envPath, log);
             if (fetchOutput.IndexOf("fatal", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 return "从官方拉取标签失败:\n" + fetchOutput;
@@ -906,8 +1032,9 @@ namespace MoviePilot_V3.Services
             string fetchOutput = null;
             foreach (string pr in PatchRepos)
             {
-                fetchOutput = RunCommand(gitExe, "-C \"" + AppConfig.CurrentBackendDir + "\" fetch " + pr + " " + PatchBranch,
-                    AppConfig.CurrentBackendDir, envPath);
+                fetchOutput = RunGitWithRepoFallback(gitExe, pr,
+                    "-C \"" + AppConfig.CurrentBackendDir + "\" fetch {0} " + PatchBranch,
+                    AppConfig.CurrentBackendDir, envPath, log);
                 if (fetchOutput.IndexOf("fatal", StringComparison.OrdinalIgnoreCase) < 0)
                 {
                     break;

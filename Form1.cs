@@ -18,6 +18,12 @@ namespace MoviePilot_V3
         private NotifyIcon notifyIcon;
         private ContextMenuStrip trayMenu;
         private System.Windows.Forms.Timer statusTimer;
+        // 定时检查 MP 更新：每分钟判断一次是否到点（到点时间 = 上次检查时间 + 间隔，记录在 app.ini）
+        private System.Windows.Forms.Timer autoUpdateTimer;
+        private bool autoUpdateRunning; // 自动更新流程进行中（防重复触发）
+        // 后台流程计数（手动升级 / 修复运行环境 / 面板自更新 / 定时自动更新）：
+        // 同一时刻只允许一套流程改代码或重启服务，避免互相踩踏
+        private int operationsRunning;
         private ToolStripMenuItem miRestart;
         private Icon appIcon;
         private bool allowClose; // 是否允许真正关闭（托盘"退出"菜单触发）
@@ -188,6 +194,14 @@ namespace MoviePilot_V3
             if (components == null) components = new System.ComponentModel.Container();
             components.Add(statusTimer);
             components.Add(notifyIcon);
+
+            // 定时检查 MP 更新：有更新自动升级并重启服务（每 60 秒判断一次是否到点，
+            // 到点时间按 app.ini 记录的上次检查时间推算，面板重启后不会打乱节奏）
+            autoUpdateTimer = new System.Windows.Forms.Timer();
+            autoUpdateTimer.Interval = 60 * 1000;
+            autoUpdateTimer.Tick += (s, e) => CheckPeriodicAutoUpdate();
+            autoUpdateTimer.Start();
+            components.Add(autoUpdateTimer);
         }
 
         /// 初始化托盘图标与托盘菜单。
@@ -386,6 +400,9 @@ namespace MoviePilot_V3
             LayoutUpdateTips();
             StartUpdateTipsCheck();
 
+            // 定时检查 MP 更新的排期（开启时输出一行：下次检查时间）
+            LogAutoUpdateSchedule();
+
             // 面板自更新遗留的旧版 exe（MoviePilot-V3-old.exe，更新重启时旧进程退出后文件锁才释放）：
             // 延迟数秒后台尽力删除，不阻塞启动；删除失败留待下次启动重试
             Task.Run(() =>
@@ -544,6 +561,7 @@ namespace MoviePilot_V3
         {
             if (panelUpdateRunning) return;
             panelUpdateRunning = true;
+            BeginOperation();
             SetBusy(true);
             Task.Run(() =>
             {
@@ -591,21 +609,33 @@ namespace MoviePilot_V3
         /// 面板更新失败提示（UI 线程弹窗并恢复界面）。
         private void NotifyPanelUpdateError(string message)
         {
-            if (IsDisposed) return;
+            if (IsDisposed)
+            {
+                EndOperation();
+                return;
+            }
             try
             {
                 BeginInvoke(new Action(() =>
                 {
-                    if (IsDisposed) return;
-                    SetBusy(false);
-                    panelUpdateRunning = false;
-                    MessageBox.Show(this, message, "面板更新失败",
-                        MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    try
+                    {
+                        if (IsDisposed) return;
+                        SetBusy(false);
+                        panelUpdateRunning = false;
+                        MessageBox.Show(this, message, "面板更新失败",
+                            MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                    finally
+                    {
+                        EndOperation();
+                    }
                 }));
             }
             catch
             {
                 // 窗口已销毁：静默
+                EndOperation();
             }
         }
 
@@ -805,8 +835,10 @@ namespace MoviePilot_V3
         private void RunTask(Action action)
         {
             SetBusy(true);
+            BeginOperation();
             Task.Run(action).ContinueWith(t =>
             {
+                EndOperation();
                 if (t.IsFaulted)
                 {
                     LogError(t.Exception != null ? t.Exception.GetBaseException().Message : "未知异常");
@@ -828,12 +860,205 @@ namespace MoviePilot_V3
             if (miRestart != null) miRestart.Enabled = !busy;
         }
 
+        /// <summary>是否有后台流程正在执行（手动升级 / 修复运行环境 / 面板自更新 / 定时自动更新）。</summary>
+        private bool OperationsBusy
+        {
+            get { return Volatile.Read(ref operationsRunning) > 0; }
+        }
+
+        /// <summary>登记一个后台流程开始（与 EndOperation 成对调用）。</summary>
+        private void BeginOperation()
+        {
+            Interlocked.Increment(ref operationsRunning);
+        }
+
+        /// <summary>登记一个后台流程结束。</summary>
+        private void EndOperation()
+        {
+            Interlocked.Decrement(ref operationsRunning);
+        }
+
+        // ---------- 定时自动更新 MoviePilot ----------
+
+        /// <summary>定时器每分钟调用一次：开启定时检查、且距上次检查已满间隔时才真正执行。</summary>
+        private void CheckPeriodicAutoUpdate()
+        {
+            AppSettings s = AppSettings.Current;
+            if (!s.AutoUpdatePeriodic || autoUpdateRunning)
+            {
+                return;
+            }
+            DateTime last;
+            if (!DateTime.TryParse(s.LastAutoUpdateTime, out last))
+            {
+                // 从未检查过（刚开启该功能 / 老配置升级上来）：以当前时间起算，满一个间隔后再检查，
+                // 避免刚打开面板就立刻升级、打断正在使用的人
+                s.LastAutoUpdateTime = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                s.Save();
+                LogAutoUpdateSchedule();
+                return;
+            }
+            if (DateTime.Now - last < TimeSpan.FromMinutes(AutoUpdateIntervalMinutes()))
+            {
+                return;
+            }
+            if (OperationsBusy || panelUpdateRunning)
+            {
+                return; // 已有流程在跑（手动升级 / 修复环境 / 面板自更新）：等下一个检查周期再补
+            }
+            RunAutoUpdate();
+        }
+
+        /// <summary>定时检查间隔（分钟，按配置范围收敛到 5 分钟 ~ 7 天）。</summary>
+        private static int AutoUpdateIntervalMinutes()
+        {
+            return Math.Max(AppSettings.MinAutoUpdateIntervalMinutes,
+                Math.Min(AppSettings.MaxAutoUpdateIntervalMinutes, AppSettings.Current.AutoUpdateIntervalMinutes));
+        }
+
+        /// <summary>间隔的可读文本（整小时显示成 N 小时，否则显示分钟）。</summary>
+        private static string IntervalText(int minutes)
+        {
+            return minutes % 60 == 0 ? (minutes / 60) + " 小时" : minutes + " 分钟";
+        }
+
+        /// <summary>下次定时检查的时间文本。</summary>
+        private string NextAutoUpdateText()
+        {
+            AppSettings s = AppSettings.Current;
+            if (!s.AutoUpdatePeriodic)
+            {
+                return "未开启";
+            }
+            DateTime last;
+            if (!DateTime.TryParse(s.LastAutoUpdateTime, out last))
+            {
+                return "开启后 " + IntervalText(AutoUpdateIntervalMinutes()) + " 内";
+            }
+            return (last + TimeSpan.FromMinutes(AutoUpdateIntervalMinutes())).ToString("yyyy-MM-dd HH:mm");
+        }
+
+        /// <summary>把定时检查的当前安排写进日志（启动时 / 保存配置后调用，未开启时不输出）。</summary>
+        private void LogAutoUpdateSchedule()
+        {
+            if (!AppSettings.Current.AutoUpdatePeriodic)
+            {
+                return;
+            }
+            Log("定时检查 MP 更新已开启：每 " + IntervalText(AutoUpdateIntervalMinutes()) +
+                "检查一次，下次检查 " + NextAutoUpdateText());
+        }
+
+        /// <summary>
+        /// 执行一次自动更新（后台线程）：检测到官方新版本才升级并重启服务，
+        /// 已是最新版本时什么都不做（不重启正在运行的服务）。
+        /// 结果同时写运行日志与托盘气泡，窗口隐藏到托盘时也能看到。
+        /// </summary>
+        private void RunAutoUpdate()
+        {
+            autoUpdateRunning = true;
+            BeginOperation();
+            // 先记录本次检查时间：无论成功失败都按间隔顺延，避免失败后每分钟重试刷屏
+            AppSettings.Current.LastAutoUpdateTime = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            AppSettings.Current.Save();
+            SetBusy(true);
+            Log("定时检查 MP 更新：开始检测（" + AppSettings.Current.RunVersion + "），下次检查 " + NextAutoUpdateText());
+            Task.Run(() =>
+            {
+                bool success = false;
+                string message = "自动更新未执行";
+                try
+                {
+                    if (!ServiceManager.IsRunning("python"))
+                    {
+                        // 服务本来就没开（用户可能主动停了）：自动升级会连带把服务启动起来，不符合预期
+                        success = true;
+                        message = "MoviePilot 服务未运行，已跳过本次自动升级";
+                        LogWarn("定时检查 MP 更新：服务未运行，跳过自动升级（不会自动启动已停止的服务）");
+                    }
+                    else
+                    {
+                        bool finished = false;
+                        UpgradeService.AutoUpdate(ServiceLog, (ok, msg) =>
+                        {
+                            finished = true;
+                            success = ok;
+                            message = msg;
+                            if (ok)
+                            {
+                                Log("定时检查 MP 更新：" + msg);
+                            }
+                            else
+                            {
+                                LogError("定时检查 MP 更新：" + msg);
+                            }
+                        });
+                        if (!finished)
+                        {
+                            message = "自动更新流程未返回结果，请查看运行日志";
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    success = false;
+                    message = "自动更新异常: " + ex.Message;
+                    LogError("定时检查 MP 更新异常: " + ex.Message);
+                }
+                finally
+                {
+                    autoUpdateRunning = false;
+                    EndOperation();
+                    if (!IsDisposed)
+                    {
+                        try
+                        {
+                            BeginInvoke(new Action(() =>
+                            {
+                                if (IsDisposed) return;
+                                SetBusy(false);
+                                if (success && lblMpUpdateTip != null)
+                                {
+                                    // 已升级到官方最新：撤销右上角"MP有新版本"提示
+                                    lblMpUpdateTip.Visible = false;
+                                    LayoutUpdateTips();
+                                }
+                                NotifyTray("MoviePilot 自动更新", message, success ? ToolTipIcon.Info : ToolTipIcon.Warning);
+                            }));
+                        }
+                        catch
+                        {
+                            // 窗口已销毁：结果已在运行日志里
+                        }
+                    }
+                }
+            });
+        }
+
+        /// <summary>托盘气泡提示（窗口隐藏到托盘时也能看到后台流程结果）。</summary>
+        private void NotifyTray(string title, string text, ToolTipIcon icon)
+        {
+            if (notifyIcon == null || string.IsNullOrEmpty(text))
+            {
+                return;
+            }
+            try
+            {
+                notifyIcon.ShowBalloonTip(10000, title, text, icon);
+            }
+            catch
+            {
+                // 托盘不可用（如资源管理器重启中）：忽略
+            }
+        }
+
         /// 后台执行"检查MP更新"（配置对话框触发）：git 检查当前运行版本是否有官方新标签。
         /// 无更新 / 检查失败（Git 缺失、代码未克隆、网络异常）时弹窗提示结果；
         /// 检测到新版本时弹窗询问用户，确认后复用 RunUpgrade 升级流程（停止服务 + 更新 + 重启）。
         private void RunCheckMpUpdate()
         {
             SetBusy(true);
+            BeginOperation();
             Task.Run(() =>
             {
                 string error = null;
@@ -847,32 +1072,50 @@ namespace MoviePilot_V3
                     hasNew = false;
                     error = "检查更新过程出现异常: " + ex.Message;
                 }
-                if (IsDisposed) return;
-                BeginInvoke(new Action(() =>
+                if (IsDisposed)
                 {
-                    if (IsDisposed) return;
-                    SetBusy(false);
-                    if (!hasNew)
+                    EndOperation();
+                    return;
+                }
+                try
+                {
+                    BeginInvoke(new Action(() =>
                     {
-                        // 检查失败给出原因；确认无更新时提示已是最新
-                        MessageBox.Show(this, error != null
-                            ? "检查失败: " + error + "\n\n当前运行的 " + AppSettings.Current.RunVersion + " 保持不变。"
-                            : "当前运行的 " + AppSettings.Current.RunVersion + " 已是最新版本，无需更新。",
-                            "检查MP更新", MessageBoxButtons.OK,
-                            error != null ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
-                        return;
-                    }
-                    // 检测到官方新版本：询问用户确认后复用升级流程
-                    if (MessageBox.Show(this,
-                        "检测到运行的 " + AppSettings.Current.RunVersion + " 有官方新版本。\n" +
-                        "是否立即升级？\n\n升级将停止并重启 MoviePilot 服务（含依赖安装与资源同步），耗时可能较长。",
-                        "检查MP更新", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
-                    {
-                        Log("已取消升级，保持当前版本");
-                        return;
-                    }
-                    RunUpgrade();
-                }));
+                        try
+                        {
+                            if (IsDisposed) return;
+                            SetBusy(false);
+                            if (!hasNew)
+                            {
+                                // 检查失败给出原因；确认无更新时提示已是最新
+                                MessageBox.Show(this, error != null
+                                    ? "检查失败: " + error + "\n\n当前运行的 " + AppSettings.Current.RunVersion + " 保持不变。"
+                                    : "当前运行的 " + AppSettings.Current.RunVersion + " 已是最新版本，无需更新。",
+                                    "检查MP更新", MessageBoxButtons.OK,
+                                    error != null ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+                                return;
+                            }
+                            // 检测到官方新版本：询问用户确认后复用升级流程
+                            if (MessageBox.Show(this,
+                                "检测到运行的 " + AppSettings.Current.RunVersion + " 有官方新版本。\n" +
+                                "是否立即升级？\n\n升级将停止并重启 MoviePilot 服务（含依赖安装与资源同步），耗时可能较长。",
+                                "检查MP更新", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                            {
+                                Log("已取消升级，保持当前版本");
+                                return;
+                            }
+                            RunUpgrade();
+                        }
+                        finally
+                        {
+                            EndOperation();
+                        }
+                    }));
+                }
+                catch
+                {
+                    EndOperation(); // 窗口句柄已销毁：本次流程不再有界面回调
+                }
             });
         }
 
@@ -880,40 +1123,65 @@ namespace MoviePilot_V3
         private void RunUpgrade()
         {
             SetBusy(true);
+            BeginOperation();
             Task.Run(() =>
             {
+                bool finished = false;
                 try
                 {
                     UpgradeService.Upgrade(ServiceLog, (success, message) =>
                     {
-                        if (IsDisposed) return;
+                        finished = true;
                         if (success) Log("升级成功: " + message);
                         else LogError("升级失败: " + message);
-                        BeginInvoke(new Action(() =>
+                        if (IsDisposed)
                         {
-                            SetBusy(false);
-                            if (success)
+                            EndOperation();
+                            return;
+                        }
+                        try
+                        {
+                            BeginInvoke(new Action(() =>
                             {
-                                // 升级成功：撤销右上角"MP有新版本"提示（下次启动重新检测）
-                                if (lblMpUpdateTip != null)
+                                try
                                 {
-                                    lblMpUpdateTip.Visible = false;
+                                    SetBusy(false);
+                                    if (success)
+                                    {
+                                        // 升级成功：撤销右上角"MP有新版本"提示（下次启动重新检测）
+                                        if (lblMpUpdateTip != null)
+                                        {
+                                            lblMpUpdateTip.Visible = false;
+                                        }
+                                        LayoutUpdateTips();
+                                    }
+                                    else
+                                    {
+                                        // 升级失败：后台重新检测，仍检测到新版本时恢复右上角提示
+                                        Task.Run(() => { try { CheckUpdateTips(); } catch { } });
+                                    }
+                                    MessageBox.Show(this, message, success ? "升级成功" : "错误",
+                                        MessageBoxButtons.OK, success ? MessageBoxIcon.Information : MessageBoxIcon.Error);
                                 }
-                                LayoutUpdateTips();
-                            }
-                            else
-                            {
-                                // 升级失败：后台重新检测，仍检测到新版本时恢复右上角提示
-                                Task.Run(() => { try { CheckUpdateTips(); } catch { } });
-                            }
-                            MessageBox.Show(this, message, success ? "升级成功" : "错误",
-                                MessageBoxButtons.OK, success ? MessageBoxIcon.Information : MessageBoxIcon.Error);
-                        }));
+                                finally
+                                {
+                                    EndOperation();
+                                }
+                            }));
+                        }
+                        catch
+                        {
+                            EndOperation(); // 窗口句柄已销毁：本次流程不再有界面回调
+                        }
                     });
                 }
                 catch (Exception ex)
                 {
                     LogError("升级过程异常: " + ex.Message);
+                    if (!finished)
+                    {
+                        EndOperation(); // 升级流程未走到回调就抛异常
+                    }
                     if (!IsDisposed)
                     {
                         BeginInvoke(new Action(() =>
@@ -931,40 +1199,65 @@ namespace MoviePilot_V3
         private void RunFixConflict()
         {
             SetBusy(true);
+            BeginOperation();
             Task.Run(() =>
             {
+                bool finished = false;
                 try
                 {
                     UpgradeService.FixCodeConflict(ServiceLog, (success, message) =>
                     {
-                        if (IsDisposed) return;
+                        finished = true;
                         if (success) Log("运行环境修复成功: " + message);
                         else LogError("运行环境修复失败: " + message);
-                        BeginInvoke(new Action(() =>
+                        if (IsDisposed)
                         {
-                            SetBusy(false);
-                            if (success)
+                            EndOperation();
+                            return;
+                        }
+                        try
+                        {
+                            BeginInvoke(new Action(() =>
                             {
-                                // 修复后已重建到官方最新：撤销右上角"MP有新版本"提示
-                                if (lblMpUpdateTip != null)
+                                try
                                 {
-                                    lblMpUpdateTip.Visible = false;
+                                    SetBusy(false);
+                                    if (success)
+                                    {
+                                        // 修复后已重建到官方最新：撤销右上角"MP有新版本"提示
+                                        if (lblMpUpdateTip != null)
+                                        {
+                                            lblMpUpdateTip.Visible = false;
+                                        }
+                                        LayoutUpdateTips();
+                                    }
+                                    else
+                                    {
+                                        // 修复失败：后台重新检测，仍检测到新版本时恢复右上角提示
+                                        Task.Run(() => { try { CheckUpdateTips(); } catch { } });
+                                    }
+                                    MessageBox.Show(this, message, success ? "修复成功" : "错误",
+                                        MessageBoxButtons.OK, success ? MessageBoxIcon.Information : MessageBoxIcon.Error);
                                 }
-                                LayoutUpdateTips();
-                            }
-                            else
-                            {
-                                // 修复失败：后台重新检测，仍检测到新版本时恢复右上角提示
-                                Task.Run(() => { try { CheckUpdateTips(); } catch { } });
-                            }
-                            MessageBox.Show(this, message, success ? "修复成功" : "错误",
-                                MessageBoxButtons.OK, success ? MessageBoxIcon.Information : MessageBoxIcon.Error);
-                        }));
+                                finally
+                                {
+                                    EndOperation();
+                                }
+                            }));
+                        }
+                        catch
+                        {
+                            EndOperation(); // 窗口句柄已销毁：本次流程不再有界面回调
+                        }
                     });
                 }
                 catch (Exception ex)
                 {
                     LogError("运行环境修复过程异常: " + ex.Message);
+                    if (!finished)
+                    {
+                        EndOperation();
+                    }
                     if (!IsDisposed)
                     {
                         BeginInvoke(new Action(() =>
@@ -1094,9 +1387,9 @@ namespace MoviePilot_V3
         /// 退出应用：确认后停止服务再退出。
         private void ExitApplication()
         {
-            if (panelUpdateRunning)
+            if (panelUpdateRunning || autoUpdateRunning)
             {
-                MessageBox.Show(this, "面板更新正在进行中，请稍候完成后再退出。", "提示",
+                MessageBox.Show(this, "后台更新流程正在进行中，请稍候完成后再退出。", "提示",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -1180,6 +1473,9 @@ namespace MoviePilot_V3
 
             // 阻止休眠开关变更立即生效（勾选阻止 / 取消恢复），无需重启面板
             ApplySleepPrevention();
+
+            // 定时检查 MP 更新 / 加速镜像配置变更：输出一行当前安排（定时未开启时不输出）
+            LogAutoUpdateSchedule();
 
             // 运行版本切换：共用端口一次只运行一个版本，重启服务后生效（下次启动自动停旧起新）
             if (oldRunVersion != AppSettings.Current.RunVersion)

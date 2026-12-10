@@ -5,6 +5,7 @@ using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using MoviePilot_V3.Services;
 
@@ -29,11 +30,27 @@ namespace MoviePilot_V3
         private CheckBox chkForceUpdate;
         private CheckBox chkAutoStart;
         private CheckBox chkTrayStart;
+        private ComboBox cmbGithubMirror;
+        private ComboBox cmbPypiMirror;
+        private Button btnTestMirror;
+        private Label lblMirrorInfo;
+        private CheckBox chkAutoUpdatePeriodic;
+        private NumericUpDown numAutoUpdateInterval;
+        private Label lblAutoUpdateInfo;
         private Button btnOK;
         private Button btnCancel;
         private Button btnCheckUpdate;
         private Button btnFixConflict;
         private Icon windowIcon; // 窗口图标：Form.Icon 不会自动释放，Dispose 时显式释放（防 GDI 句柄泄漏）
+
+        // 下拉项与配置值一一对应：索引 0/1 固定为「自动」「关闭」，之后是各镜像 id
+        private readonly List<string> githubMirrorIds = new List<string>();
+        private readonly List<string> pypiMirrorIds = new List<string>();
+        // 本次打开的窗口里点过「测速并选择」后的结果（null 表示本次没测速，点确定时不改动已保存的测速结果）
+        private string testedGithubPreferred;
+        private string testedPypiPreferred;
+        private string testedAt;
+        private bool mirrorTestRunning;
 
         /// 点击"检查MP更新"时为 true（配置已保存，调用方据此执行检查更新与确认升级流程）
         public bool CheckUpdateRequested { get; private set; }
@@ -137,9 +154,10 @@ namespace MoviePilot_V3
             {
                 Icon = windowIcon;
             }
-            // 尺寸 580x660：运行版本 + 四行数值配置 + GitHub Token + 代理（类型/地址/端口，端口独立成行）+
-            // 六个开关 + 操作按钮行 + 确定/取消行；输入控件列从 x=280 起（最宽输入右边界 510，右侧留 70px）
-            ClientSize = new Size(580, 660);
+            // 输入控件列从 x=280 起；窗口 640x728：运行版本 + 四行数值配置 + GitHub Token + 代理（类型/地址/端口）+
+            // 加速镜像（GitHub / Python 包 + 测速按钮）+ 定时检查 MP 更新 + 六个开关（后四个两列排布）+
+            // 操作按钮行 + 确定/取消行
+            ClientSize = new Size(640, 728);
             BackColor = bg;
             ForeColor = fg;
             Font = uiFont;
@@ -236,8 +254,9 @@ namespace MoviePilot_V3
             {
                 Text = "阻止Windows休眠和睡眠",
                 AutoSize = true,
+                Font = new Font("微软雅黑", 9F),
                 ForeColor = fg,
-                Location = new Point(20, 380)
+                Location = new Point(20, 534)
             };
 
             // 打印 Debug 日志：勾选后 uv / pip / git 等子进程命令输出以 DEBUG 级别
@@ -246,8 +265,9 @@ namespace MoviePilot_V3
             {
                 Text = "打印Debug日志（显示 uv / pip / git 命令输出）",
                 AutoSize = true,
+                Font = new Font("微软雅黑", 9F),
                 ForeColor = fg,
-                Location = new Point(20, 410)
+                Location = new Point(344, 534)
             };
 
             // GitHub Token（下载 GitHub 资源文件时携带 Authorization 请求头）
@@ -320,13 +340,106 @@ namespace MoviePilot_V3
                 TextAlign = HorizontalAlignment.Right
             };
 
+            // GitHub 加速镜像：prefix 式镜像（镜像地址 + GitHub 原始地址），用于下载便携版 Python / MinGit /
+            // ffmpeg / 版本资源，以及 git clone / fetch 官方仓库；「自动」按测速结果选用，「关闭」走官方直连
+            Label lblGithubMirror = new Label
+            {
+                Text = "GitHub 加速",
+                AutoSize = true,
+                ForeColor = labelGray,
+                Location = new Point(20, 380)
+            };
+            cmbGithubMirror = new ComboBox
+            {
+                Location = new Point(280, 380),
+                Width = 180,
+                DropDownStyle = ComboBoxStyle.DropDownList
+            };
+
+            // Python 包加速镜像：给 pip / uv 安装依赖注入软件源（PIP_INDEX_URL / UV_DEFAULT_INDEX）
+            Label lblPypiMirror = new Label
+            {
+                Text = "Python 包加速",
+                AutoSize = true,
+                ForeColor = labelGray,
+                Location = new Point(20, 414)
+            };
+            cmbPypiMirror = new ComboBox
+            {
+                Location = new Point(280, 414),
+                Width = 180,
+                DropDownStyle = ComboBoxStyle.DropDownList
+            };
+
+            // 测速并选择：对全部候选（含直连 / 官方源）真实请求一遍，按首字节耗时自动选最快可用项
+            btnTestMirror = new Button
+            {
+                Text = "测速并选择",
+                BackColor = Color.FromArgb(60, 60, 60),
+                FlatStyle = FlatStyle.Flat,
+                ForeColor = fg,
+                Location = new Point(480, 378),
+                Size = new Size(140, 27)
+            };
+            btnTestMirror.Click += BtnTestMirror_Click;
+
+            // 镜像测速结果说明（未测速 / 上次测速结论）
+            lblMirrorInfo = new Label
+            {
+                Text = "",
+                AutoSize = false,
+                Font = new Font("微软雅黑", 8.5F),
+                ForeColor = labelGray,
+                Location = new Point(20, 446),
+                Size = new Size(600, 18)
+            };
+
+            // 定时检查 MP 更新：面板运行期间按间隔检查官方新版本，发现新版自动升级并重启服务
+            chkAutoUpdatePeriodic = new CheckBox
+            {
+                Text = "定时检查MP更新（有更新自动升级并重启服务）",
+                AutoSize = true,
+                Font = new Font("微软雅黑", 9F),
+                ForeColor = fg,
+                Location = new Point(20, 474)
+            };
+
+            // 检查间隔（分钟）：最小值 5 分钟避免频繁拉取官方标签，最大 7 天
+            Label lblInterval = new Label
+            {
+                Text = "检查间隔（分钟）",
+                AutoSize = true,
+                ForeColor = labelGray,
+                Location = new Point(40, 506)
+            };
+            numAutoUpdateInterval = new NumericUpDown
+            {
+                Location = new Point(280, 504),
+                Width = 100,
+                Minimum = AppSettings.MinAutoUpdateIntervalMinutes,
+                Maximum = AppSettings.MaxAutoUpdateIntervalMinutes,
+                TextAlign = HorizontalAlignment.Right
+            };
+
+            // 上次 / 下次检查时间提示
+            lblAutoUpdateInfo = new Label
+            {
+                Text = "",
+                AutoSize = false,
+                Font = new Font("微软雅黑", 8.5F),
+                ForeColor = labelGray,
+                Location = new Point(400, 508),
+                Size = new Size(220, 18)
+            };
+
             // 启动时更新版本（对比官方最新标签，发现新版本自动更新 v3 分支）
             chkAutoUpdate = new CheckBox
             {
                 Text = "启动时更新版本（对比官方最新标签，重建 v3 分支）",
                 AutoSize = true,
+                Font = new Font("微软雅黑", 9F),
                 ForeColor = fg,
-                Location = new Point(20, 440)
+                Location = new Point(20, 562)
             };
 
             // 更新时强制更新前端资源与后端认证 / 站点资源（默认勾选）：
@@ -336,8 +449,9 @@ namespace MoviePilot_V3
             {
                 Text = "更新时强制更新前端资源和后端认证和站点资源",
                 AutoSize = true,
+                Font = new Font("微软雅黑", 9F),
                 ForeColor = fg,
-                Location = new Point(20, 470)
+                Location = new Point(344, 562)
             };
 
             // 启动时自动启动 Nginx 和 Python
@@ -345,8 +459,9 @@ namespace MoviePilot_V3
             {
                 Text = "打开应用自动启动 Nginx 和 Python",
                 AutoSize = true,
+                Font = new Font("微软雅黑", 9F),
                 ForeColor = fg,
-                Location = new Point(20, 500)
+                Location = new Point(20, 590)
             };
 
             // 启动时驻留系统托盘（不显示主窗口）
@@ -354,9 +469,14 @@ namespace MoviePilot_V3
             {
                 Text = "启动时驻留托盘（不显示主窗口）",
                 AutoSize = true,
+                Font = new Font("微软雅黑", 9F),
                 ForeColor = fg,
-                Location = new Point(20, 530)
+                Location = new Point(344, 590)
             };
+
+            // 定时检查间隔 / 开关变化时刷新"下次检查"提示
+            chkAutoUpdatePeriodic.CheckedChanged += (s, e) => UpdateAutoUpdateInfo();
+            numAutoUpdateInterval.ValueChanged += (s, e) => UpdateAutoUpdateInfo();
 
             // 检查MP更新（保存配置后触发 git 检查，发现新版本时询问确认再走升级流程）
             btnCheckUpdate = new Button
@@ -365,7 +485,7 @@ namespace MoviePilot_V3
                 BackColor = Color.FromArgb(60, 60, 60),
                 FlatStyle = FlatStyle.Flat,
                 ForeColor = fg,
-                Location = new Point(20, 564),
+                Location = new Point(20, 626),
                 Size = new Size(140, 38)
             };
             btnCheckUpdate.Click += BtnCheckUpdate_Click;
@@ -378,7 +498,7 @@ namespace MoviePilot_V3
                 BackColor = Color.FromArgb(60, 60, 60),
                 FlatStyle = FlatStyle.Flat,
                 ForeColor = fg,
-                Location = new Point(ClientSize.Width - 160 - 20, 564),
+                Location = new Point(ClientSize.Width - 160 - 20, 626),
                 Size = new Size(160, 38)
             };
             btnFixConflict.Click += BtnFixConflict_Click;
@@ -393,7 +513,7 @@ namespace MoviePilot_V3
                 BackColor = Color.FromArgb(60, 60, 60),
                 FlatStyle = FlatStyle.Flat,
                 ForeColor = fg,
-                Location = new Point(btnOKLeft, 610),
+                Location = new Point(btnOKLeft, 672),
                 Size = new Size(100, 38)
             };
             btnOK.Click += BtnOK_Click;
@@ -405,7 +525,7 @@ namespace MoviePilot_V3
                 BackColor = Color.FromArgb(60, 60, 60),
                 FlatStyle = FlatStyle.Flat,
                 ForeColor = fg,
-                Location = new Point(btnOKLeft + 115, 610), // 115 = 100 + 15 间距
+                Location = new Point(btnOKLeft + 115, 672), // 115 = 100 + 15 间距
                 Size = new Size(100, 38)
             };
             CancelButton = btnCancel;
@@ -428,6 +548,16 @@ namespace MoviePilot_V3
             Controls.Add(txtProxyHost);
             Controls.Add(lblProxyPort);
             Controls.Add(numProxyPort);
+            Controls.Add(lblGithubMirror);
+            Controls.Add(cmbGithubMirror);
+            Controls.Add(lblPypiMirror);
+            Controls.Add(cmbPypiMirror);
+            Controls.Add(btnTestMirror);
+            Controls.Add(lblMirrorInfo);
+            Controls.Add(chkAutoUpdatePeriodic);
+            Controls.Add(lblInterval);
+            Controls.Add(numAutoUpdateInterval);
+            Controls.Add(lblAutoUpdateInfo);
             Controls.Add(chkPreventSleep);
             Controls.Add(chkDebugLog);
             Controls.Add(chkAutoUpdate);
@@ -496,6 +626,202 @@ namespace MoviePilot_V3
             txtProxyHost.Text = s.ProxyHost;
             numProxyPort.Value = Clamp(s.ProxyPort, (int)numProxyPort.Minimum, (int)numProxyPort.Maximum);
             UpdateProxyControls();
+
+            // 加速镜像下拉项 + 定时检查 MP 更新
+            InitMirrorCombos();
+            chkAutoUpdatePeriodic.Checked = s.AutoUpdatePeriodic;
+            numAutoUpdateInterval.Value = Clamp(s.AutoUpdateIntervalMinutes,
+                (int)numAutoUpdateInterval.Minimum, (int)numAutoUpdateInterval.Maximum);
+            UpdateMirrorInfo();
+        }
+
+        /// <summary>
+        /// 填充两个镜像下拉框：索引 0 固定为「自动（用测速结果）」、索引 1 为「关闭（直连 / 官方源）」，
+        /// 之后依次是各镜像。ids 列表与下拉项一一对应，保存时按索引取回配置值。
+        /// </summary>
+        private void InitMirrorCombos()
+        {
+            AppSettings s = AppSettings.Current;
+
+            githubMirrorIds.Clear();
+            cmbGithubMirror.Items.Clear();
+            githubMirrorIds.Add(MirrorService.ModeAuto);
+            cmbGithubMirror.Items.Add("自动（用测速结果）");
+            githubMirrorIds.Add(MirrorService.ModeOff);
+            cmbGithubMirror.Items.Add("关闭（直连官方）");
+            foreach (MirrorService.GithubMirror m in MirrorService.GithubMirrors)
+            {
+                githubMirrorIds.Add(m.Id);
+                cmbGithubMirror.Items.Add(m.Name);
+            }
+
+            pypiMirrorIds.Clear();
+            cmbPypiMirror.Items.Clear();
+            pypiMirrorIds.Add(MirrorService.ModeAuto);
+            cmbPypiMirror.Items.Add("自动（用测速结果）");
+            pypiMirrorIds.Add(MirrorService.ModeOff);
+            cmbPypiMirror.Items.Add("关闭（官方 PyPI）");
+            foreach (MirrorService.PackageMirror m in MirrorService.PackageMirrors)
+            {
+                pypiMirrorIds.Add(m.Id);
+                cmbPypiMirror.Items.Add(m.Name);
+            }
+
+            // 配置值是 auto / off / 镜像 id；已下线的镜像 id 回落到「自动」
+            int githubIndex = githubMirrorIds.IndexOf((s.GithubMirror ?? "").ToLowerInvariant());
+            cmbGithubMirror.SelectedIndex = githubIndex >= 0 ? githubIndex : 0;
+            int pypiIndex = pypiMirrorIds.IndexOf((s.PypiMirror ?? "").ToLowerInvariant());
+            cmbPypiMirror.SelectedIndex = pypiIndex >= 0 ? pypiIndex : 0;
+        }
+
+        /// <summary>刷新镜像说明与"下次检查"提示（测速完成后 / 打开窗口时调用）。</summary>
+        private void UpdateMirrorInfo()
+        {
+            string githubPreferred = testedGithubPreferred != null ? testedGithubPreferred : AppSettings.Current.GithubMirrorPreferred;
+            string pypiPreferred = testedPypiPreferred != null ? testedPypiPreferred : AppSettings.Current.PypiMirrorPreferred;
+            string testedTime = testedAt != null ? testedAt : AppSettings.Current.LastMirrorTestTime;
+            if (string.IsNullOrEmpty(githubPreferred) && string.IsNullOrEmpty(pypiPreferred))
+            {
+                lblMirrorInfo.Text = "镜像未测速：当前按官方直连 / 官方源；点右侧\"测速并选择\"自动选最快可用项";
+            }
+            else
+            {
+                lblMirrorInfo.Text = "测速结果：GitHub " + MirrorService.DescribeGithubMirror(githubPreferred) +
+                                     " / Python 包 " + MirrorService.DescribePackageMirror(pypiPreferred) +
+                                     (string.IsNullOrEmpty(testedTime) ? "" : "（" + testedTime + "）");
+            }
+            UpdateAutoUpdateInfo();
+        }
+
+        /// <summary>刷新定时检查的"下次检查"提示（按当前勾选与间隔实时推算）。</summary>
+        private void UpdateAutoUpdateInfo()
+        {
+            if (lblAutoUpdateInfo == null || chkAutoUpdatePeriodic == null)
+            {
+                return;
+            }
+            if (!chkAutoUpdatePeriodic.Checked)
+            {
+                lblAutoUpdateInfo.Text = "已关闭";
+                return;
+            }
+            DateTime last;
+            if (!DateTime.TryParse(AppSettings.Current.LastAutoUpdateTime, out last))
+            {
+                lblAutoUpdateInfo.Text = "保存后开始计时";
+                return;
+            }
+            DateTime next = last + TimeSpan.FromMinutes((double)numAutoUpdateInterval.Value);
+            lblAutoUpdateInfo.Text = "下次检查 " + next.ToString("MM-dd HH:mm");
+        }
+
+        /// <summary>
+        /// 测速并选择：对全部 GitHub 加速候选（含直连）与 Python 包候选（含官方 PyPI）做真实请求，
+        /// 按首字节耗时自动选最快的可用项；结果显示在弹窗与窗口说明里，点"确定"时连同配置一起保存。
+        /// </summary>
+        private void BtnTestMirror_Click(object sender, EventArgs e)
+        {
+            if (mirrorTestRunning)
+            {
+                return;
+            }
+            mirrorTestRunning = true;
+            btnTestMirror.Enabled = false;
+            btnTestMirror.Text = "测速中...";
+            cmbGithubMirror.Enabled = false;
+            cmbPypiMirror.Enabled = false;
+            lblMirrorInfo.Text = "正在测速（每个候选最多等待 10 秒）...";
+            // 测速按已保存的代理配置走（窗口里刚改的代理要保存后才生效）
+            Task.Run(() =>
+            {
+                List<MirrorService.ProbeResult> githubResults = null;
+                List<MirrorService.ProbeResult> pypiResults = null;
+                string error = null;
+                try
+                {
+                    githubResults = MirrorService.TestGithubMirrors(null);
+                    pypiResults = MirrorService.TestPackageMirrors(null);
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                }
+                if (IsDisposed)
+                {
+                    return;
+                }
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        try
+                        {
+                            if (IsDisposed) return;
+                            mirrorTestRunning = false;
+                            btnTestMirror.Enabled = true;
+                            btnTestMirror.Text = "测速并选择";
+                            cmbGithubMirror.Enabled = true;
+                            cmbPypiMirror.Enabled = true;
+                            if (error != null)
+                            {
+                                lblMirrorInfo.Text = "测速失败：" + error;
+                                MessageBox.Show(this, "测速过程出现异常：\n" + error, "测速失败",
+                                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+                                return;
+                            }
+                            testedGithubPreferred = MirrorService.PickBest(githubResults);
+                            testedPypiPreferred = MirrorService.PickBest(pypiResults);
+                            testedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                            // 下拉切回「自动」：实际使用的镜像由刚测出的结果决定
+                            cmbGithubMirror.SelectedIndex = 0;
+                            cmbPypiMirror.SelectedIndex = 0;
+                            UpdateMirrorInfo();
+                            MessageBox.Show(this,
+                                BuildMirrorReport(githubResults, pypiResults, testedGithubPreferred, testedPypiPreferred),
+                                "镜像测速结果", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        }
+                        finally
+                        {
+                            mirrorTestRunning = false;
+                        }
+                    }));
+                }
+                catch
+                {
+                    // 窗口已销毁：忽略
+                }
+            });
+        }
+
+        /// <summary>把两组测速结果拼成可读报告（可用项在前，已选中的标注「← 已选择」）。</summary>
+        private static string BuildMirrorReport(List<MirrorService.ProbeResult> githubResults,
+            List<MirrorService.ProbeResult> pypiResults, string githubBest, string pypiBest)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("GitHub 加速（探测 MoviePilot 官方 version.py）：");
+            AppendProbeLines(sb, githubResults, githubBest);
+            sb.AppendLine();
+            sb.AppendLine("Python 包（探测 PyPI 索引 pip）：");
+            AppendProbeLines(sb, pypiResults, pypiBest);
+            sb.AppendLine();
+            sb.AppendLine("镜像已切到\"自动\"：实际使用最快的可用项，下载 / 安装失败时会自动改走官方直连。");
+            sb.Append("点\"确定\"保存本次选择。");
+            return sb.ToString();
+        }
+
+        private static void AppendProbeLines(StringBuilder sb, List<MirrorService.ProbeResult> results, string bestId)
+        {
+            if (results == null || results.Count == 0)
+            {
+                sb.AppendLine("  （无结果）");
+                return;
+            }
+            foreach (MirrorService.ProbeResult r in results)
+            {
+                bool chosen = r.Ok && r.Id == bestId;
+                sb.AppendLine("  " + r.Name + "：" + (r.Ok ? r.Milliseconds + " 毫秒" : "不可用（" + r.Message + "）") +
+                              (chosen ? "  ← 已选择" : ""));
+            }
         }
 
         /// 代理类型不是手动 http 时禁用地址/端口输入（系统代理读系统设置，关闭时无需填写）。
@@ -511,6 +837,13 @@ namespace MoviePilot_V3
             if (value < min) return min;
             if (value > max) return max;
             return value;
+        }
+
+        /// <summary>按下拉框选中项取回配置值（索引越界时回落到「自动」）。</summary>
+        private static string SelectedMirrorId(List<string> ids, ComboBox combo)
+        {
+            int index = combo.SelectedIndex;
+            return index >= 0 && index < ids.Count ? ids[index] : MirrorService.ModeAuto;
         }
 
         /// 代理地址格式校验：IPv4（四段各 0-255）或主机名（localhost / 域名，段内字母数字与连字符）；
@@ -646,6 +979,25 @@ namespace MoviePilot_V3
                 s.ForceUpdateResources = chkForceUpdate.Checked;
                 s.AutoStartServices = chkAutoStart.Checked;
                 s.StartMinimizedToTray = chkTrayStart.Checked;
+                // 定时检查 MP 更新（有更新自动升级并重启服务）
+                s.AutoUpdatePeriodic = chkAutoUpdatePeriodic.Checked;
+                s.AutoUpdateIntervalMinutes = (int)numAutoUpdateInterval.Value;
+                // 加速镜像：下拉项 → 配置值（0=自动 / 1=关闭 / 其余为镜像 id）；
+                // 只有本次点过"测速并选择"才改写测速结果，否则保留上次结论
+                s.GithubMirror = SelectedMirrorId(githubMirrorIds, cmbGithubMirror);
+                s.PypiMirror = SelectedMirrorId(pypiMirrorIds, cmbPypiMirror);
+                if (testedGithubPreferred != null)
+                {
+                    s.GithubMirrorPreferred = testedGithubPreferred;
+                }
+                if (testedPypiPreferred != null)
+                {
+                    s.PypiMirrorPreferred = testedPypiPreferred;
+                }
+                if (testedAt != null)
+                {
+                    s.LastMirrorTestTime = testedAt;
+                }
                 s.GitHubToken = txtToken.Text.Trim();
                 // 下拉顺序：0=系统代理 / 1=http / 2=关闭；socks5 已移除
                 s.ProxyType = cmbProxyType.SelectedIndex == 0 ? "system" : (cmbProxyType.SelectedIndex == 1 ? "http" : "");

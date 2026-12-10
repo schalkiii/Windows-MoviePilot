@@ -8,6 +8,7 @@ using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32;
 
 namespace MoviePilot_V3.Services
@@ -85,22 +86,141 @@ namespace MoviePilot_V3.Services
             // 每轮环境准备重置 tar 失败标记：上一轮部署失败（如临时断网）后，再次点"启动服务" /
             // "修复运行环境"会重新尝试检测 / 部署，不必重启面板（tarExePath 成功后保持缓存不再检测）
             tarUnavailable = false;
+            // 启用了加速镜像时在日志里说明当前走哪个源（未启用保持官方直连，不占日志）
+            if (MirrorService.ActiveGithubMirror() != null || MirrorService.ActivePackageMirror() != null)
+            {
+                log.Info(MirrorService.DescribeActive());
+            }
             // 先确保 bsdtar（tar）：Python 等 .tar.gz 解压依赖它；系统缺失时自动下载 libarchive 便携版
             EnsureTar(log);
+            // 组件之间没有依赖（各自下载自己的压缩包、解压到自己的目录），并发拉取：
+            // 原来串行等 6 段下载，最慢的一段就把总时间拖满；并发后总耗时接近"最慢的一段"。
+            // 媒体工具（ffmpeg 188 MB / fpcalc 4 MB）可按配置跳过：只用下载 / 整理功能时能省下大部分等待
+            if (AppSettings.Current.InstallMediaTools)
+            {
+                RunParallel(log,
+                    l => EnsureNginx(l),
+                    l => EnsureGit(l),
+                    l => EnsurePython(l),
+                    l => EnsureUv(l),
+                    l => EnsureFpcalc(l),
+                    l => EnsureFFmpeg(l));
+            }
+            else
+            {
+                RunParallel(log,
+                    l => EnsureNginx(l),
+                    l => EnsureGit(l),
+                    l => EnsurePython(l),
+                    l => EnsureUv(l));
+                log.Info("已跳过媒体工具（ffmpeg / fpcalc，约 192 MB）：需要转码时用 MoviePilot-V3.exe -c installmedia 补装");
+            }
             // git 不读 Windows 系统代理：把当前代理（系统代理 / 手动 http）写入 git 全局配置，关闭时清空
+            // 放在组件准备好之后，保证用的是便携版 git（没有便携版则用系统 git）
             ApplyGitProxy(log);
-            EnsureNginx(log);
-            EnsureGit(log);
-            EnsurePython(log);
-            EnsureUv(log);
-            // 媒体工具：系统 PATH 未安装 fpcalc / ffmpeg 时下载便携版（失败仅提示不阻断，下次启动重试）
-            EnsureFpcalc(log);
-            EnsureFFmpeg(log);
             SyncNginxConfigs(log);
             // 先确保后端代码（克隆官方 v3 + 打 v3-rebase 补丁）：依赖安装（requirements.txt）与站点资源（SITE_DIR）都位于代码目录内
             EnsureCode(log);
             EnsureVenv(log);
             EnsureSiteFiles(log);
+        }
+
+        /// <summary>
+        /// 只读检查运行环境：每个组件是否存在、占用多少空间，以及后端代码 / 虚拟环境状态。
+        /// 不下载、不改任何文件，毫秒级返回，用于排障和"为什么点启动要等很久"的定位。
+        /// </summary>
+        public static string DescribeComponents()
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("MoviePilot-V3 运行环境检查（只读，不下载）");
+            sb.AppendLine("程序目录: " + AppConfig.BASE_DIR);
+            sb.AppendLine();
+            sb.AppendLine("组件        状态    占用");
+            AppendComponentLine(sb, "Nginx", AppConfig.NGINX_DIR, Path.Combine(AppConfig.NGINX_DIR, "nginx.exe"));
+            AppendComponentLine(sb, "Git", AppConfig.GIT_DIR, null);
+            AppendComponentLine(sb, "Python", AppConfig.CurrentPythonDir, null);
+            AppendComponentLine(sb, "uv", AppConfig.UV_DIR, null);
+            AppendComponentLine(sb, "tar", AppConfig.TAR_DIR, null);
+            AppendComponentLine(sb, "fpcalc", AppConfig.FPCALC_DIR, null);
+            AppendComponentLine(sb, "ffmpeg", AppConfig.FFMPEG_DIR, null);
+            sb.AppendLine();
+            sb.AppendLine("后端代码: " + (Directory.Exists(Path.Combine(AppConfig.CurrentBackendDir, ".git")) ? "已就绪" : "缺失") +
+                          "  " + AppConfig.CurrentBackendDir);
+            sb.AppendLine("虚拟环境: " + (Directory.Exists(AppConfig.CurrentVenvDir) ? "已建立" : "缺失") + "  " + AppConfig.CurrentVenvDir);
+            sb.AppendLine("前端静态资源: " + (SiteFilesReady() ? "已就绪" : "缺失"));
+            sb.AppendLine("媒体工具: " + (AppSettings.Current.InstallMediaTools ? "首次安装会下载（ffmpeg + fpcalc，约 192 MB）" : "已按配置跳过（-c installmedia 可补装）"));
+            sb.AppendLine("GitHub 加速: " + (MirrorService.ActiveGithubMirror() != null ? MirrorService.ActiveGithubMirror().Name : "未启用（官方直连）"));
+            sb.AppendLine("Python 包源: " + (MirrorService.ActivePackageMirror() != null ? MirrorService.ActivePackageMirror().Name : "未启用（官方源）"));
+            return sb.ToString();
+        }
+
+        private static void AppendComponentLine(StringBuilder sb, string display, string dir, string probeFile)
+        {
+            bool exists = probeFile != null ? File.Exists(probeFile) : Directory.Exists(dir);
+            string state = exists ? "已就绪" : "缺失";
+            bool truncated = false;
+            string size = exists ? (DirectorySizeMb(dir, out truncated).ToString("F1") + " MB" + (truncated ? "（扫描 1.5 秒上限，实际更大）" : "")) : "-";
+            sb.AppendLine(string.Format("{0,-10}  {1,-6}  {2}", display, state, size));
+        }
+
+        /// <summary>统计目录体积；最多扫 1.5 秒，避免超大目录把检查命令拖住。</summary>
+        private static double DirectorySizeMb(string dir, out bool truncated)
+        {
+            truncated = false;
+            if (!Directory.Exists(dir)) return 0;
+            Stopwatch watch = Stopwatch.StartNew();
+            long total = 0;
+            try
+            {
+                foreach (string file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                {
+                    if (watch.ElapsedMilliseconds > 1500) { truncated = true; break; }
+                    try { total += new FileInfo(file).Length; }
+                    catch { }
+                }
+            }
+            catch { }
+            return total / 1048576.0;
+        }
+
+        /// <summary>
+        /// 并发执行若干"互不依赖"的准备步骤（最多 3 个同时跑，避免把带宽和磁盘打满）。
+        /// 单个步骤抛异常不影响其它步骤，异常统一收集后写进日志；日志调用串行化，避免多线程拼行。
+        /// </summary>
+        internal static void RunParallel(Action<string> log, params Action<Action<string>>[] steps)
+        {
+            if (steps == null || steps.Length == 0) return;
+            if (steps.Length == 1) { steps[0](log); return; }
+
+            object logGate = new object();
+            Action<string> safeLog = delegate (string message)
+            {
+                lock (logGate) { try { log(message); } catch { } }
+            };
+
+            int maxConcurrency = Math.Min(3, steps.Length);
+            List<Exception> errors = new List<Exception>();
+            using (SemaphoreSlim gate = new SemaphoreSlim(maxConcurrency, maxConcurrency))
+            {
+                Task[] tasks = new Task[steps.Length];
+                for (int i = 0; i < steps.Length; i++)
+                {
+                    Action<Action<string>> step = steps[i];
+                    tasks[i] = Task.Run(delegate
+                    {
+                        gate.Wait();
+                        try { step(safeLog); }
+                        catch (Exception ex) { lock (errors) { errors.Add(ex); } }
+                        finally { gate.Release(); }
+                    });
+                }
+                try { Task.WaitAll(tasks); }
+                catch (AggregateException ex) { lock (errors) { errors.AddRange(ex.InnerExceptions); } }
+            }
+            foreach (Exception ex in errors)
+            {
+                safeLog("组件准备失败：" + ex.Message + "（其它组件不受影响，下次启动会重试）");
+            }
         }
 
         /// <summary>
@@ -455,6 +575,12 @@ namespace MoviePilot_V3.Services
 
         /// <summary>确保 fpcalc（Chromaprint 音频指纹）可用：系统 PATH 已安装或便携版已部署则跳过，
         /// 否则下载官方 portable zip 部署到 runtime\fpcalc（失败仅提示不阻断）。</summary>
+        /// <summary>补装媒体工具（ffmpeg / fpcalc）：跳过配置也能手动装。</summary>
+        public static void InstallMediaTools(Action<string> log)
+        {
+            RunParallel(log, l => EnsureFpcalc(l), l => EnsureFFmpeg(l));
+        }
+
         public static void EnsureFpcalc(Action<string> log)
         {
             if (ExistsOnSystemPath("fpcalc.exe"))
@@ -709,7 +835,8 @@ namespace MoviePilot_V3.Services
         }
 
         /// <summary>安装/更新后端 Python 依赖：优先 pip install -r requirements.txt（旧版兼容）；
-        /// requirements.txt 缺失时改用 uv sync 按 pyproject.toml + uv.lock 安装（官方新版依赖管理）。</summary>
+        /// requirements.txt 缺失时改用 uv sync 按 pyproject.toml + uv.lock 安装（官方新版依赖管理）。
+        /// 配置了 Python 包镜像（pip / uv）时先按镜像安装，失败自动改用官方源重试，镜像挂掉不影响装依赖。</summary>
         public static void InstallRequirements(string pythonExe, Action<string> log)
         {
             string reqFile = Path.Combine(AppConfig.CurrentBackendDir, "requirements.txt");
@@ -729,8 +856,25 @@ namespace MoviePilot_V3.Services
                 {
                     { "PYTHONUTF8", "1" }
                 };
+                MirrorService.PackageMirror mirror = MirrorService.ActivePackageMirror();
+                if (mirror != null)
+                {
+                    MirrorService.ApplyPackageMirrorEnv(pythonEnv);
+                    log.Info("Python 包镜像: " + mirror.Name + "（" + mirror.IndexUrl + "）");
+                }
+                int exitCode;
                 RunProcessOutput(pythonExe,
-                    "-m pip install " + proxyArgs + "-r \"" + reqFile + "\" --upgrade", AppConfig.CurrentBackendDir, AppConfig.BuildEnvPath(), pythonEnv);
+                    "-m pip install " + proxyArgs + "-r \"" + reqFile + "\" --upgrade", AppConfig.CurrentBackendDir,
+                    AppConfig.BuildEnvPath(), pythonEnv, out exitCode);
+                if (exitCode != 0 && mirror != null)
+                {
+                    // 镜像不可用（同步延迟 / 缺包 / 源挂了）：清掉镜像变量改用官方源再装一次
+                    log.Warn("使用镜像安装依赖失败（退出码 " + exitCode + "），改用官方源重试...");
+                    RemovePackageMirrorEnv(pythonEnv);
+                    RunProcessOutput(pythonExe,
+                        "-m pip install " + proxyArgs + "-r \"" + reqFile + "\" --upgrade", AppConfig.CurrentBackendDir,
+                        AppConfig.BuildEnvPath(), pythonEnv);
+                }
                 return;
             }
             string pyProject = Path.Combine(AppConfig.CurrentBackendDir, "pyproject.toml");
@@ -757,11 +901,30 @@ namespace MoviePilot_V3.Services
                 extraEnv["HTTP_PROXY"] = proxy;
                 extraEnv["HTTPS_PROXY"] = proxy;
             }
-            string args = "lock --no-cache --directory \"" + AppConfig.CurrentBackendDir + "\"";
-            RunProcessOutput(uvExe, args, AppConfig.CurrentBackendDir, AppConfig.BuildEnvPath(), extraEnv);
+            MirrorService.PackageMirror uvMirror = MirrorService.ActivePackageMirror();
+            if (uvMirror != null)
+            {
+                MirrorService.ApplyPackageMirrorEnv(extraEnv);
+                log.Info("Python 包镜像: " + uvMirror.Name + "（" + uvMirror.IndexUrl + "）");
+            }
+            int uvExitCode = RunUvSyncInstall(uvExe, log, extraEnv);
+            if (uvExitCode != 0 && uvMirror != null)
+            {
+                log.Warn("使用镜像安装依赖失败（退出码 " + uvExitCode + "），改用官方源重试...");
+                RemovePackageMirrorEnv(extraEnv);
+                RunUvSyncInstall(uvExe, log, extraEnv);
+            }
+        }
+
+        /// <summary>
+        /// 按当前代码目录的依赖清单执行一次 uv 安装（lock + sync，与官方一致：不安装项目本身），
+        /// 返回 sync 的退出码（-1 表示启动失败 / 超时，非 0 表示失败），供「镜像失败改官方源重试」判断。
+        /// </summary>
+        private static int RunUvSyncInstall(string uvExe, Action<string> log, Dictionary<string, string> extraEnv)
+        {
             try
             {
-                if (Directory.Exists(Path.Combine(AppConfig.CurrentBackendDir, "moviepilot.egg-info"))) 
+                if (Directory.Exists(Path.Combine(AppConfig.CurrentBackendDir, "moviepilot.egg-info")))
                 {
                     Directory.Delete(Path.Combine(AppConfig.CurrentBackendDir, "moviepilot.egg-info"), true);
                 }
@@ -769,17 +932,33 @@ namespace MoviePilot_V3.Services
             catch (Exception)
             {
             }
+            string args = "lock --no-cache --directory \"" + AppConfig.CurrentBackendDir + "\"";
+            RunProcessOutput(uvExe, args, AppConfig.CurrentBackendDir, AppConfig.BuildEnvPath(), extraEnv);
             // 与官方一致：按 uv.lock 锁定版本安装到面板 venv（不安装项目本身）
             if (AppConfig.CurrentBackendDir.EndsWith("-T"))
             {
                 args = "sync --directory \"" + AppConfig.CurrentBackendDir + "\" --locked --no-default-groups --group runtime-free-threaded --no-dev --no-install-project";
-                RunProcessOutput(uvExe, args, AppConfig.CurrentBackendDir, AppConfig.BuildEnvPath(), extraEnv);
             }
-            else {
+            else
+            {
                 args = "sync --directory \"" + AppConfig.CurrentBackendDir + "\" --locked --no-default-groups --no-dev --group runtime-standard --no-install-project";
-                RunProcessOutput(uvExe, args, AppConfig.CurrentBackendDir, AppConfig.BuildEnvPath(), extraEnv);
             }
-            
+            int exitCode;
+            RunProcessOutput(uvExe, args, AppConfig.CurrentBackendDir, AppConfig.BuildEnvPath(), extraEnv, out exitCode);
+            return exitCode;
+        }
+
+        /// <summary>清掉镜像相关环境变量（镜像安装失败改用官方源时调用）。</summary>
+        private static void RemovePackageMirrorEnv(Dictionary<string, string> env)
+        {
+            if (env == null)
+            {
+                return;
+            }
+            foreach (string key in new[] { "PIP_INDEX_URL", "PIP_TRUSTED_HOST", "UV_DEFAULT_INDEX", "UV_INDEX_URL" })
+            {
+                env.Remove(key);
+            }
         }
 
         // ==================== 站点资源（GitHub raw，携带 Token） ====================
@@ -1128,16 +1307,54 @@ namespace MoviePilot_V3.Services
         }
 
         /// <summary>下载 URL 到文件：成功返回 true；失败写日志并删除残留返回 false。
+        /// 配置了 GitHub 加速镜像且是 GitHub 地址时先走镜像，镜像失败自动改走官方直连（镜像挂掉不影响使用）。
+        /// 需要携带 GitHub Token 的请求（withAuth）不走第三方镜像：避免 Token 泄露给镜像运营方。
         /// 网络类失败自动重试 3 次（间隔 2 秒），HTTP 4xx 等确定性错误不重试（对齐原 curl --retry 3）。
         /// timeoutSec 为单次请求超时（连接 + 单块传输读超时，默认 5 分钟）。
         /// 跨类复用：PanelUpdateService 下载面板更新 exe 共用本方法。</summary>
         public static bool HttpDownloadToFile(string url, string destFile, Action<string> log, bool withAuth, int timeoutSec = 300)
+        {
+            string mirrorUrl = withAuth ? null : MirrorService.RewriteGithubUrl(url);
+            if (mirrorUrl != null && DownloadOnce(mirrorUrl, destFile, log, withAuth, timeoutSec))
+            {
+                return true;
+            }
+            if (mirrorUrl != null)
+            {
+                log.Warn("加速镜像下载失败，改为官方直连重试（可在配置窗口用\"测速并选择\"换个镜像）");
+            }
+            return DownloadOnce(url, destFile, log, withAuth, timeoutSec);
+        }
+
+        /// <summary>按指定地址下载（不参与镜像改写）：供 HttpDownloadToFile 的镜像 / 直连两条路径复用。</summary>
+        private static bool DownloadOnce(string url, string destFile, Action<string> log, bool withAuth, int timeoutSec)
         {
             for (int attempt = 0; attempt < 3; attempt++)
             {
                 try
                 {
                     log.Info("下载: " + url + (attempt > 0 ? "（第 " + (attempt + 1) + " 次重试）" : ""));
+                    // 大文件先探一下能不能分段：服务端支持 Range 时用 4 条连接并发抓，单连接被限速也能跑满带宽
+                    if (!withAuth && attempt == 0)
+                    {
+                        long probeLength = 0;
+                        bool rangeOk = false;
+                        using (HttpWebResponse probe = SendHttpRequest(url, withAuth, timeoutSec))
+                        {
+                            probeLength = probe.ContentLength;
+                            string acceptRanges = probe.Headers[HttpResponseHeader.AcceptRanges];
+                            rangeOk = !string.IsNullOrEmpty(acceptRanges) &&
+                                      acceptRanges.IndexOf("bytes", StringComparison.OrdinalIgnoreCase) >= 0;
+                        }
+                        if (rangeOk && probeLength >= SegmentMinBytes)
+                        {
+                            if (TryDownloadSegmented(url, destFile, log, withAuth, timeoutSec, probeLength))
+                            {
+                                return true;
+                            }
+                            log.Warn("分段下载没成功，改回单连接重下（结果不受影响，只是慢一点）");
+                        }
+                    }
                     using (HttpWebResponse response = SendHttpRequest(url, withAuth, timeoutSec))
                     using (Stream input = response.GetResponseStream())
                     using (FileStream output = new FileStream(destFile, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -1145,10 +1362,36 @@ namespace MoviePilot_V3.Services
                         // 流式落盘：不整包载入内存（git 45MB / python 60MB），避免大文件内存峰值
                         byte[] buffer = new byte[64 * 1024];
                         int read;
+                        long totalBytes = response.ContentLength; // 服务端没给长度时为 -1
+                        long doneBytes = 0;
+                        Stopwatch watch = Stopwatch.StartNew();
+                        long lastReportMs = 0;
                         while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
                         {
                             output.Write(buffer, 0, read);
+                            doneBytes += read;
+                            // 大文件每 2 秒报一次进度：首次安装不再是黑盒，能看出是在下还是卡住
+                            if (watch.ElapsedMilliseconds - lastReportMs >= 2000)
+                            {
+                                lastReportMs = watch.ElapsedMilliseconds;
+                                double doneMb = doneBytes / 1048576.0;
+                                double speed = doneBytes / 1048576.0 / Math.Max(0.001, watch.Elapsed.TotalSeconds);
+                                if (totalBytes > 0)
+                                {
+                                    double totalMb = totalBytes / 1048576.0;
+                                    log.Info("已下载 " + doneMb.ToString("F1") + " / " + totalMb.ToString("F1") + " MB（" +
+                                             (doneBytes * 100 / totalBytes) + "%，" + speed.ToString("F1") + " MB/s）");
+                                }
+                                else
+                                {
+                                    log.Info("已下载 " + doneMb.ToString("F1") + " MB（" + speed.ToString("F1") + " MB/s）");
+                                }
+                            }
                         }
+                        watch.Stop();
+                        log.Info("下载完成: " + (doneBytes / 1048576.0).ToString("F1") + " MB，用时 " +
+                                 watch.Elapsed.TotalSeconds.ToString("F1") + " 秒，平均 " +
+                                 (doneBytes / 1048576.0 / Math.Max(0.001, watch.Elapsed.TotalSeconds)).ToString("F1") + " MB/s");
                     }
                     return true;
                 }
@@ -1210,6 +1453,119 @@ namespace MoviePilot_V3.Services
             }
         }
 
+        /// <summary>
+        /// 清掉上次异常退出残留的分段临时文件（tmp\*.partN）。这些文件只有本程序会产生，
+        /// 面板启动时扫一遍，避免多次中断后白占磁盘。
+        /// </summary>
+        public static int CleanupPartialDownloads()
+        {
+            int removed = 0;
+            try
+            {
+                if (!Directory.Exists(AppConfig.TMP_DIR)) return 0;
+                foreach (string file in Directory.GetFiles(AppConfig.TMP_DIR, "*.part*"))
+                {
+                    try { File.Delete(file); removed++; }
+                    catch { }
+                }
+            }
+            catch { }
+            return removed;
+        }
+
+        /// <summary>小于这个体积不分段：小文件多开连接只会更慢。</summary>
+        private const long SegmentMinBytes = 8L * 1024 * 1024;
+
+        /// <summary>分段数：4 条连接在本机实测比单连接快 1.5 倍（0.60 → 0.91 MB/s），再多收益递减。</summary>
+        private const int SegmentCount = 4;
+
+        /// <summary>
+        /// 把大文件切成 4 段并发下载，分别落到 .partN，校验长度后拼成目标文件。
+        /// 任意一段失败或长度不符就返回 false，由调用方退回单连接重下。
+        /// </summary>
+        private static bool TryDownloadSegmented(string url, string destFile, Action<string> log, bool withAuth, int timeoutSec, long totalBytes)
+        {
+            string[] partFiles = new string[SegmentCount];
+            for (int i = 0; i < SegmentCount; i++)
+            {
+                partFiles[i] = destFile + ".part" + i;
+            }
+            long partSize = totalBytes / SegmentCount;
+            int failed = 0;
+            log.Info("文件 " + (totalBytes / 1048576.0).ToString("F1") + " MB，分 " + SegmentCount + " 段并发下载");
+            Stopwatch watch = Stopwatch.StartNew();
+            try
+            {
+                Parallel.For(0, SegmentCount, i =>
+                {
+                    long from = i * partSize;
+                    long to = (i == SegmentCount - 1) ? totalBytes - 1 : from + partSize - 1;
+                    try
+                    {
+                        using (HttpWebResponse response = SendHttpRequest(url, withAuth, timeoutSec, from, to))
+                        {
+                            if ((int)response.StatusCode != 206)
+                            {
+                                throw new HttpStatusException((int)response.StatusCode, "服务端不支持分段（返回 " + (int)response.StatusCode + "）");
+                            }
+                            using (Stream input = response.GetResponseStream())
+                            using (FileStream output = new FileStream(partFiles[i], FileMode.Create, FileAccess.Write, FileShare.None))
+                            {
+                                byte[] buffer = new byte[64 * 1024];
+                                int read;
+                                while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                                {
+                                    output.Write(buffer, 0, read);
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        Interlocked.Increment(ref failed);
+                    }
+                });
+                watch.Stop();
+                if (failed > 0) return false;
+
+                // 校验每段长度：短了说明被限流或连接中断，宁可重下也不拼出坏包
+                long expected = totalBytes;
+                long actual = 0;
+                for (int i = 0; i < SegmentCount; i++)
+                {
+                    if (!File.Exists(partFiles[i])) return false;
+                    actual += new FileInfo(partFiles[i]).Length;
+                }
+                if (actual != expected) return false;
+
+                using (FileStream output = new FileStream(destFile, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    for (int i = 0; i < SegmentCount; i++)
+                    {
+                        using (FileStream part = new FileStream(partFiles[i], FileMode.Open, FileAccess.Read, FileShare.Read))
+                        {
+                            part.CopyTo(output, 256 * 1024);
+                        }
+                    }
+                }
+                log.Info("下载完成: " + (totalBytes / 1048576.0).ToString("F1") + " MB，用时 " +
+                         watch.Elapsed.TotalSeconds.ToString("F1") + " 秒，平均 " +
+                         (totalBytes / 1048576.0 / Math.Max(0.001, watch.Elapsed.TotalSeconds)).ToString("F1") + " MB/s（" + SegmentCount + " 段并发 + 拼接）");
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                for (int i = 0; i < SegmentCount; i++)
+                {
+                    try { if (File.Exists(partFiles[i])) File.Delete(partFiles[i]); } catch { }
+                }
+            }
+        }
+
         /// <summary>下载组件压缩包到 tmp（内部安装流程用；网络类失败已自动重试）。</summary>
         private static bool DownloadFile(string url, string destFile, Action<string> log, bool withAuth)
         {
@@ -1220,7 +1576,7 @@ namespace MoviePilot_V3.Services
         /// AllowAutoRedirect=false：.NET 自动重定向在跨主机时仍携带 Authorization，与 curl 语义
         /// 不一致（Token 不应泄露给重定向目标）；逐跳手动跟随，跨主机（如 GitHub 302 →
         /// objects.githubusercontent.com）后自动剥离 Authorization 头。</summary>
-        private static HttpWebResponse SendHttpRequest(string url, bool withAuth, int timeoutSec)
+        private static HttpWebResponse SendHttpRequest(string url, bool withAuth, int timeoutSec, long rangeFrom = -1, long rangeTo = -1)
         {
             Uri original;
             if (!Uri.TryCreate(url, UriKind.Absolute, out original))
@@ -1234,6 +1590,11 @@ namespace MoviePilot_V3.Services
                 bool sendAuth = withAuth &&
                     new Uri(currentUrl).Host.Equals(original.Host, StringComparison.OrdinalIgnoreCase);
                 HttpWebRequest request = BuildHttpRequest(currentUrl, sendAuth, timeoutSec);
+                // 分段下载：区间头要在每一跳（含 GitHub 302 后的对象存储）都带上，否则最后只拿到整包
+                if (rangeFrom >= 0)
+                {
+                    request.AddRange(rangeFrom, rangeTo >= rangeFrom ? rangeTo : rangeFrom);
+                }
                 HttpWebResponse response;
                 try
                 {
@@ -1811,6 +2172,15 @@ namespace MoviePilot_V3.Services
         /// <summary>执行进程并返回完整输出（用于 pip 等需要查看输出的场景）。</summary>
         private static string RunProcessOutput(string fileName, string arguments, string workingDir, string envPath, Dictionary<string, string> extraEnv = null)
         {
+            int exitCode;
+            return RunProcessOutput(fileName, arguments, workingDir, envPath, extraEnv, out exitCode);
+        }
+
+        /// <summary>执行进程并返回完整输出，同时给出退出码（-1 表示启动失败或超时被强制结束），
+        /// 供「镜像装依赖失败改用官方源重试」等需要判断成功与否的调用方使用。</summary>
+        private static string RunProcessOutput(string fileName, string arguments, string workingDir, string envPath, Dictionary<string, string> extraEnv, out int exitCode)
+        {
+            exitCode = -1;
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo
@@ -1860,9 +2230,10 @@ namespace MoviePilot_V3.Services
                     {
                         try { p.Kill(); } catch { }
                         p.WaitForExit();
-                        return sb.ToString();
+                        return sb.ToString(); // 超时：exitCode 保持 -1，视为失败
                     }
                     p.WaitForExit();
+                    try { exitCode = p.ExitCode; } catch { exitCode = -1; }
                     return sb.ToString();
                 }
                 finally
@@ -1912,3 +2283,5 @@ namespace MoviePilot_V3.Services
         }
     }
 }
+
+

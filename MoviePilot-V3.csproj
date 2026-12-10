@@ -77,6 +77,10 @@
     <Reference Include="System.Drawing" />
     <Reference Include="System.IO.Compression.FileSystem" />
     <Reference Include="System.Management" />
+    <Reference Include="System.Xaml" />
+    <Reference Include="PresentationCore" />
+    <Reference Include="PresentationFramework" />
+    <Reference Include="WindowsBase" />
     <Reference Include="System.Windows.Forms" />
   </ItemGroup>
   <ItemGroup>
@@ -98,8 +102,11 @@
       <SubType>Form</SubType>
     </Compile>
     <Compile Include="Services\ServiceManager.cs" />
+    <Compile Include="Services\ProcessProbe.cs" /><Compile Include="Services\SelfTest.cs" />
+    <Compile Include="Wpf\ModernShell.cs" />
     <Compile Include="Services\UpgradeService.cs" />
     <Compile Include="Services\NginxConfigService.cs" />
+    <Compile Include="Services\MirrorService.cs" />
     <Compile Include="Services\PanelUpdateService.cs" />
     <Compile Include="Services\EnvironmentSetup.cs" />
     <Compile Include="Services\LogExtensions.cs" />
@@ -143,3 +150,4 @@
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>
+

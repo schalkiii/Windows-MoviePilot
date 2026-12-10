@@ -27,6 +27,17 @@ namespace MoviePilot_V3
         public const bool DefaultForceUpdateResources = true;
         // 运行版本默认值：标准版（MoviePilot-V3；freethreaded 版为 MoviePilot-V3-T）
         public const string DefaultRunVersion = "MoviePilot-V3";
+        // 定时检查 MP 更新（有更新自动升级并重启服务），默认关闭
+        public const bool DefaultAutoUpdatePeriodic = false;
+        // 定时检查间隔（分钟），默认 6 小时；最短 5 分钟，最长 7 天
+        public const int DefaultAutoUpdateIntervalMinutes = 360;
+        public const int MinAutoUpdateIntervalMinutes = 5;
+        public const int MaxAutoUpdateIntervalMinutes = 10080;
+        // 加速镜像默认值：auto（使用测速结果，未测速时按直连 / 官方源）
+        public const string DefaultMirrorMode = "auto";
+        // 首次安装时是否下载媒体工具（ffmpeg 约 188 MB、fpcalc 约 4 MB），默认开启；
+        // 只用下载 / 整理功能、不转码的用户可以关掉，首次启动少下 190 MB、少等几分钟
+        public const bool DefaultInstallMediaTools = true;
 
         /// 当前生效的配置（程序启动时加载一次）
         public static AppSettings Current { get; } = Load();
@@ -48,11 +59,20 @@ namespace MoviePilot_V3
 
         // 启动时检查并更新版本（对比官方最新标签，默认关闭）
         public bool AutoUpdateOnStart { get; set; } = false;
+        // 定时检查 MP 更新（面板运行期间按间隔检查，发现新版本自动升级并重启服务，默认关闭）
+        public bool AutoUpdatePeriodic { get; set; } = DefaultAutoUpdatePeriodic;
+        // 定时检查间隔（分钟）
+        public int AutoUpdateIntervalMinutes { get; set; } = DefaultAutoUpdateIntervalMinutes;
+        // 上次定时检查的时间（"yyyy-MM-dd HH:mm:ss"，空表示还没检查过）：
+        // 持久化保存，面板重启后仍按原节奏等待，不会每次启动都立刻更新
+        public string LastAutoUpdateTime { get; set; } = "";
         // 启动时自动启动 Nginx 和 Python（默认关闭）
         public bool AutoStartServices { get; set; } = false;
         // 打印 Debug 日志（uv / pip / git 等子进程命令输出），默认关闭；
         // 关闭时面板只显示 INFO / ERROR 级别的主流程日志
         public bool DebugLog { get; set; } = false;
+        // 首次安装时下载媒体工具（ffmpeg / fpcalc）；关掉后用 -c installmedia 随时补装
+        public bool InstallMediaTools { get; set; } = DefaultInstallMediaTools;
         // 阻止 Windows 空闲休眠/睡眠（面板运行期间生效，退出面板时自动恢复），默认关闭
         public bool PreventSleep { get; set; } = false;
 
@@ -65,6 +85,17 @@ namespace MoviePilot_V3
         public string ProxyHost { get; set; } = "";
         // 代理端口
         public int ProxyPort { get; set; } = 0;
+
+        // GitHub 加速镜像：auto（用测速结果）/ off（直连官方）/ 镜像 id（gh-proxy / ghproxy / geekertao）
+        public string GithubMirror { get; set; } = DefaultMirrorMode;
+        // GitHub 镜像测速结果（镜像 id；direct 表示直连更快；空表示还没测过）
+        public string GithubMirrorPreferred { get; set; } = "";
+        // Python 包加速镜像：auto（用测速结果）/ off（官方源）/ 镜像 id（aliyun / huawei / tuna / tencent）
+        public string PypiMirror { get; set; } = DefaultMirrorMode;
+        // Python 包镜像测速结果（镜像 id；official 表示官方源更快；空表示还没测过）
+        public string PypiMirrorPreferred { get; set; } = "";
+        // 上次镜像测速时间（"yyyy-MM-dd HH:mm:ss"）
+        public string LastMirrorTestTime { get; set; } = "";
 
         // 上次成功同步补丁（v3-rebase）时补丁分支最新提交的时间（"yyyy-MM-dd HH:mm:ss"），
         // 按运行版本目录分开记录（v3 / V3T 各一个）：两个目录的补丁同步进度互不污染，
@@ -163,6 +194,46 @@ namespace MoviePilot_V3
                                     s.AutoUpdateOnStart = au;
                                 }
                                 break;
+                            case "install_media_tools":
+                                bool imt;
+                                if (bool.TryParse(value, out imt))
+                                {
+                                    s.InstallMediaTools = imt;
+                                }
+                                break;
+                            case "auto_update_periodic":
+                                bool aup;
+                                if (bool.TryParse(value, out aup))
+                                {
+                                    s.AutoUpdatePeriodic = aup;
+                                }
+                                break;
+                            case "auto_update_interval_minutes":
+                                int aui;
+                                if (int.TryParse(value, out aui) &&
+                                    aui >= MinAutoUpdateIntervalMinutes && aui <= MaxAutoUpdateIntervalMinutes)
+                                {
+                                    s.AutoUpdateIntervalMinutes = aui;
+                                }
+                                break;
+                            case "last_auto_update_time":
+                                s.LastAutoUpdateTime = value;
+                                break;
+                            case "github_mirror":
+                                s.GithubMirror = value.Length == 0 ? DefaultMirrorMode : value.ToLowerInvariant();
+                                break;
+                            case "github_mirror_preferred":
+                                s.GithubMirrorPreferred = value.ToLowerInvariant();
+                                break;
+                            case "pypi_mirror":
+                                s.PypiMirror = value.Length == 0 ? DefaultMirrorMode : value.ToLowerInvariant();
+                                break;
+                            case "pypi_mirror_preferred":
+                                s.PypiMirrorPreferred = value.ToLowerInvariant();
+                                break;
+                            case "last_mirror_test_time":
+                                s.LastMirrorTestTime = value;
+                                break;
                             case "force_update_resources":
                                 bool fr;
                                 if (bool.TryParse(value, out fr))
@@ -259,14 +330,23 @@ namespace MoviePilot_V3
                 sb.AppendLine("status_monitor_sec=" + StatusMonitorSec);
                 sb.AppendLine("start_minimized_to_tray=" + StartMinimizedToTray);
                 sb.AppendLine("auto_update_on_start=" + AutoUpdateOnStart);
+                sb.AppendLine("auto_update_periodic=" + AutoUpdatePeriodic);
+                sb.AppendLine("auto_update_interval_minutes=" + AutoUpdateIntervalMinutes);
+                sb.AppendLine("last_auto_update_time=" + LastAutoUpdateTime);
                 sb.AppendLine("force_update_resources=" + ForceUpdateResources);
                 sb.AppendLine("auto_start_services=" + AutoStartServices);
                 sb.AppendLine("debug_log=" + DebugLog);
+                sb.AppendLine("install_media_tools=" + InstallMediaTools);
                 sb.AppendLine("prevent_sleep=" + PreventSleep);
                 sb.AppendLine("github_token=" + GitHubToken);
                 sb.AppendLine("proxy_type=" + ProxyType);
                 sb.AppendLine("proxy_host=" + ProxyHost);
                 sb.AppendLine("proxy_port=" + ProxyPort);
+                sb.AppendLine("github_mirror=" + GithubMirror);
+                sb.AppendLine("github_mirror_preferred=" + GithubMirrorPreferred);
+                sb.AppendLine("pypi_mirror=" + PypiMirror);
+                sb.AppendLine("pypi_mirror_preferred=" + PypiMirrorPreferred);
+                sb.AppendLine("last_mirror_test_time=" + LastMirrorTestTime);
                 sb.AppendLine("last_rebase_patch_time_v3=" + LastRebasePatchTimeV3);
                 sb.AppendLine("last_rebase_patch_time_t=" + LastRebasePatchTimeT);
                 File.WriteAllText(ConfigPath, sb.ToString(), Utf8NoBom);

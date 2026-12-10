@@ -5,3 +5,5 @@
 /obj/
 /tools/
 *.csproj.user
+
+dist/
