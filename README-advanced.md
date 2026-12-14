@@ -95,8 +95,18 @@ Debug 构建将 `Configuration` 改为 `Debug`，产物输出到 `bin\` 目录�
 | `prevent_sleep` | `False` | 阻止 Windows 空闲休眠 / 睡眠（面板运行期间生效，退出面板时自动恢复） | **保存即生效** |
 
 > 说明：`nginx_port` / `backend_port` 修改保存时，面板会更新 nginx 配置模板、同步到 nginx 实际加载的 conf\ 目录并自动重载生效（nginx 未运行时下次启动生效）。
-> 
-> **面板修改端口会重载 nginx，后端端口需重启服务后生效（MP后端启动时,传入后端端口环境变量 `PORT`）。
+>
+> **面板修改端口会重载 nginx，后端端口需重启服务后生效**（MP 后端启动时传入后端端口环境变量 `PORT`）。
+
+### 复制目录做隔离测试
+
+要在不影响正式实例的情况下复制一份测试环境，只改 `nginx_port` / `backend_port` 还不够：
+
+1. 复制整个面板目录；复制时排除 `runtime\Nginx\logs\nginx.pid`，避免测试实例拿着旧 pid 去操作正式 Nginx。
+2. 测试副本中关闭 `auto_start_services`、`auto_update_on_start`、`auto_update_periodic` 和 `force_update_resources`，避免打开面板就自动起服务、升级代码或覆盖资源。
+3. 同步修改 `config\nginx.conf` 与 `runtime\Nginx\conf\nginx.conf` 的监听端口、upstream 端口；也可以先打开一次测试面板，在配置窗口保存端口，让面板自动同步。
+4. 如果要启动 Python 后端，还要检查 `server\MoviePilot-V3\config\app.env` 中的数据库和缓存。只换 HTTP 端口不会隔离 PostgreSQL / Redis；测试副本应使用独立数据库（或独立 schema）和独立 Redis db，否则两个后端会操作同一份数据、下载器和定时任务。
+5. 1.3.1 起，单实例锁和命令行日志管道按面板所在目录区分。不同目录的面板可以同时打开，测试目录的 `-c` 命令也只把日志送到本目录面板；进程探测按 `runtime` 路径区分，不会把正式实例的 Nginx / Python 当成测试实例进程。
 
 ### 运行版本（run_version）
 
@@ -274,9 +284,13 @@ MoviePilot-V3.exe -ui winforms    # 用旧的 WinForms 界面启动（默认已�
 
 ffmpeg（约 188 MB）和 fpcalc（约 4 MB）只在用转码、指纹识别时才需要。配置项 `install_media_tools` 改成 `False` 后，首次启动会跳过这两个组件并写一行日志说明，少下约 192 MB、少等几分钟；需要时执行 `MoviePilot-V3.exe -c installmedia` 随时补装，`-c envcheck` 也会显示当前是"会下载"还是"已跳过"。
 
+### 1.3.1 的多目录隔离
+
+单实例互斥锁和命令行日志管道改为按面板目录生成名称。复制出的测试目录可以和正式目录同时运行面板，不会提示“已在运行”，也不会把测试命令日志发到正式面板。配合独立端口、pid 文件和数据库 / Redis，可做不影响正式实例的副本验证。
+
 ### 日志与绘制
 
-日志按批进入界面（WPF 侧 120 毫秒一批、单批最多 600 条），列表用虚拟化容器，滚动与追加都不再逐行重绘；托盘提示与命令行日志管道（`MoviePilotV3.PanelLog`）保持兼容。
+日志按批进入界面（WPF 侧 120 毫秒一批、单批最多 600 条），列表用虚拟化容器，滚动与追加都不再逐行重绘；托盘提示与命令行日志管道按安装目录隔离（`MoviePilotV3.PanelLog.<目录标识>`）。
 
 ## 补丁包说明（v3-rebase）
 

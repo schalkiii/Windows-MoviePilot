@@ -1,6 +1,8 @@
 using System;
 using System.Drawing;
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using System.Windows.Forms;
 
 namespace MoviePilot_V3
@@ -139,8 +141,36 @@ namespace MoviePilot_V3
             return null;
         }
 
-        /// 面板日志命名管道：命令行模式（-c）把日志实时发送到面板运行日志区（面板未运行时静默）。
-        public const string PANEL_LOG_PIPE = "MoviePilotV3.PanelLog";
+        /// 不同安装目录的面板使用各自的单实例锁和日志管道。
+        /// 这样复制出来的测试实例可以和正式实例同时运行，不会互相顶掉窗口或串日志。
+        public static readonly string INSTANCE_ID = BuildInstanceId(BASE_DIR);
+        public static readonly string PANEL_MUTEX_NAME = @"Local\MoviePilot-V3-Panel." + INSTANCE_ID;
+
+        /// 面板日志命名管道：命令行模式（-c）把日志实时发送到本目录面板运行日志区（面板未运行时静默）。
+        public static readonly string PANEL_LOG_PIPE = "MoviePilotV3.PanelLog." + INSTANCE_ID;
+
+        private static string BuildInstanceId(string baseDir)
+        {
+            try
+            {
+                string normalized = Path.GetFullPath(baseDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                normalized = normalized.ToUpperInvariant();
+                using (SHA1 sha1 = SHA1.Create())
+                {
+                    byte[] hash = sha1.ComputeHash(Encoding.Unicode.GetBytes(normalized));
+                    StringBuilder sb = new StringBuilder(12);
+                    for (int i = 0; i < 6; i++)
+                    {
+                        sb.Append(hash[i].ToString("x2"));
+                    }
+                    return sb.ToString();
+                }
+            }
+            catch
+            {
+                return "default";
+            }
+        }
 
         /// Python 可执行文件：优先虚拟环境（按当前运行版本），未创建时回退便携版目录。
         public static string GetPythonExe()

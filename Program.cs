@@ -46,7 +46,7 @@ namespace MoviePilot_V3
             // 单实例检查：已运行的面板则提示并退出。检查通过后才释放内置资源，
             // 避免在不同目录启动的第二个实例误释放 ico / config（互斥锁被拒时直接退出）
             bool createdNew;
-            instanceMutex = new Mutex(true, "Local\\MoviePilot-V3-Panel", out createdNew);
+            instanceMutex = new Mutex(true, AppConfig.PANEL_MUTEX_NAME, out createdNew);
             if (!createdNew)
             {
                 MessageBox.Show("MoviePilot 服务管理面板已在运行，请勿重复启动。", "提示",
