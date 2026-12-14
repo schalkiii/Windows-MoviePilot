@@ -5,9 +5,9 @@
 ## 特点
 
 - **傻瓜式可视化**：全部操作只需点击按钮，无需任何命令行知识
-- **WPF 控制台界面（1.2.0 起，1.3.0 定型）**：主窗口换成 WPF（GPU 合成、DPI 自适应、虚拟化日志），状态卡 + 侧栏信息一目了然；旧界面仍可用 `-ui winforms` 切回；1.3.0 起首次安装可按 `install_media_tools` 跳过 ffmpeg/fpcalc（约 192 MB），后用 `-c installmedia` 补装
+- **WPF 控制台界面（1.3.2 视觉整理）**：GPU 合成、DPI 自适应、虚拟化日志；三张状态卡等宽铺满，运行状态用色点标识，日志区使用独立深色面板。旧界面仍可用 `-ui winforms` 切回；首次安装可按 `install_media_tools` 跳过 ffmpeg/fpcalc（约 192 MB），后用 `-c installmedia` 补装
 - **状态查询 0 子进程**：不再每 5 秒起 PowerShell 查进程（旧实现单次约 0.8 秒），改为进程内快通道，实测 **781.8 ms → 0.014 ms**，每小时少建 720 个 powershell.exe
-- **自带自检**：`-c selftest` 逐段计时状态查询并断言 14 项，报告写入 `logs\selftest.txt`
+- **自带自检**：`-c selftest` 逐段计时状态查询并断言 15 项，报告写入 `logs\selftest.txt`
 - **零手动环境配置**：nginx / Git / Python / uv 便携版自动下载安装，与系统环境互不干扰
 - **媒体组件自动下载**：自动检测系统 fpcalc（音频指纹）与 FFmpeg，缺失时自动下载便携版，已安装则直接使用系统版本
 - **自动建虚拟环境**：后端运行在独立 venv 中，依赖隔离、可随时重建
@@ -68,7 +68,7 @@ MoviePilot-V3\
 3. 等待后端初始化完成后（约 30~60 秒），浏览器访问：`http://127.0.0.1:3000`
 4. 首次访问,需自行在WEB页面上设置用户名和密码
 
-![面板主界面](img/main-window.png)
+![面板主界面](img/console-wpf.png)
 
 ## 致谢
 

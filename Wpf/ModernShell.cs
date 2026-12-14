@@ -40,8 +40,10 @@ namespace MoviePilot_V3.WpfUi
         private static readonly Color Bg = Color.FromRgb(0x0B, 0x0E, 0x14);
         private static readonly Color SideBg = Color.FromRgb(0x0F, 0x13, 0x1A);
         private static readonly Color CardBg = Color.FromRgb(0x14, 0x19, 0x22);
-        private static readonly Color CardBorder = Color.FromRgb(0x1F, 0x27, 0x33);
-        private static readonly Color TextMain = Color.FromRgb(0xE6, 0xED, 0xF7);
+        private static readonly Color CardBorder = Color.FromRgb(0x20, 0x2A, 0x38);
+        private static readonly Color InsetBg = Color.FromRgb(0x0D, 0x13, 0x1C);
+        private static readonly Color HoverBg = Color.FromRgb(0x1B, 0x25, 0x35);
+        private static readonly Color TextMain = Color.FromRgb(0xE8, 0xEF, 0xF9);
         private static readonly Color TextMuted = Color.FromRgb(0x8B, 0x98, 0xAB);
         private static readonly Color Accent = Color.FromRgb(0x4C, 0x8D, 0xFF);
         private static readonly Color Green = Color.FromRgb(0x2B, 0xD9, 0x7C);
@@ -59,6 +61,8 @@ namespace MoviePilot_V3.WpfUi
         private static readonly SolidColorBrush SideBrush = B(SideBg);
         private static readonly SolidColorBrush CardBrush = B(CardBg);
         private static readonly SolidColorBrush CardLineBrush = B(CardBorder);
+        private static readonly SolidColorBrush InsetBrush = B(InsetBg);
+        private static readonly SolidColorBrush HoverBrush = B(HoverBg);
         private static readonly SolidColorBrush TextBrush = B(TextMain);
         private static readonly SolidColorBrush MutedBrush = B(TextMuted);
         private static readonly SolidColorBrush AccentBrush = B(Accent);
@@ -88,6 +92,8 @@ namespace MoviePilot_V3.WpfUi
         private TextBlock pythonState;
         private Border nginxPill;
         private Border pythonPill;
+        private System.Windows.Shapes.Ellipse nginxDot;
+        private System.Windows.Shapes.Ellipse pythonDot;
         private TextBlock nginxDetail;
         private TextBlock pythonDetail;
         private TextBlock footerLeft;
@@ -111,10 +117,10 @@ namespace MoviePilot_V3.WpfUi
         public ModernShell()
         {
             Title = "MoviePilot 控制台";
-            Width = 1180;
-            Height = 780;
-            MinWidth = 980;
-            MinHeight = 640;
+            Width = 1240;
+            Height = 820;
+            MinWidth = 1040;
+            MinHeight = 680;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             Background = BgBrush;
             FontFamily = new FontFamily(UiFont);
@@ -146,7 +152,7 @@ namespace MoviePilot_V3.WpfUi
 
         private UIElement BuildLayout()
         {
-            Grid root = new Grid();
+            Grid root = new Grid { Background = BgBrush };
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -238,22 +244,32 @@ namespace MoviePilot_V3.WpfUi
         private UIElement BuildBody()
         {
             Grid g = new Grid();
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(214) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(226) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             g.Children.Add(BuildSidebar());
 
-            Grid main = new Grid { Margin = new Thickness(20, 18, 20, 12) };
+            Grid main = new Grid { Margin = new Thickness(22, 20, 22, 14), Background = BgBrush };
             main.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             main.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            // 状态卡片区
-            StackPanel cards = new StackPanel { Orientation = Orientation.Horizontal };
-            nginxCard = StatusCard("Nginx", "反向代理 · 前端静态资源", out nginxState, out nginxPill, out nginxDetail);
-            pythonCard = StatusCard("Python 后端", "MoviePilot · 127.0.0.1", out pythonState, out pythonPill, out pythonDetail);
+            // 三张状态卡用等宽列铺满，避免宽屏下右侧留白。
+            Grid cards = new Grid();
+            cards.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            cards.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            cards.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            cards.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            cards.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            nginxCard = StatusCard("N", Accent, "Nginx", "反向代理 · 前端静态资源", out nginxState, out nginxPill, out nginxDot, out nginxDetail);
+            pythonCard = StatusCard("P", Green, "Python 后端", "MoviePilot · 应用接口", out pythonState, out pythonPill, out pythonDot, out pythonDetail);
+            Border infoCard = InfoCard();
+            Grid.SetColumn(nginxCard, 0);
+            Grid.SetColumn(pythonCard, 2);
+            Grid.SetColumn(infoCard, 4);
             cards.Children.Add(nginxCard);
-            cards.Children.Add(WithMargin(pythonCard, 14, 0, 0, 0));
-            cards.Children.Add(WithMargin(InfoCard(), 14, 0, 0, 0));
+            cards.Children.Add(pythonCard);
+            cards.Children.Add(infoCard);
             main.Children.Add(cards);
 
             logCard = BuildLogCard();
@@ -268,7 +284,7 @@ namespace MoviePilot_V3.WpfUi
         private UIElement BuildSidebar()
         {
             Border side = new Border { Background = SideBrush, BorderBrush = CardLineBrush, BorderThickness = new Thickness(0, 0, 1, 0) };
-            StackPanel stack = new StackPanel { Margin = new Thickness(14, 16, 14, 16) };
+            StackPanel stack = new StackPanel { Margin = new Thickness(16, 18, 16, 18) };
 
             stack.Children.Add(SideLabel("快捷操作"));
             stack.Children.Add(SideAction("打开 MoviePilot 首页", () => OpenUrl(AppConfig.SITE_URL)));
@@ -328,46 +344,86 @@ namespace MoviePilot_V3.WpfUi
             return bar;
         }
 
-        private Border StatusCard(string name, string sub, out TextBlock state, out Border pill, out TextBlock detail)
+        private Border StatusCard(string glyph, Color glyphColor, string name, string sub,
+            out TextBlock state, out Border pill, out System.Windows.Shapes.Ellipse dot, out TextBlock detail)
         {
             Border card = new Border
             {
                 Background = CardBrush,
                 BorderBrush = CardLineBrush,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(14),
-                Padding = new Thickness(16, 14, 16, 14),
-                Width = 292
+                CornerRadius = new CornerRadius(16),
+                Padding = new Thickness(18, 16, 18, 16),
+                MinHeight = 138
             };
             StackPanel s = new StackPanel();
 
             Grid head = new Grid();
+            head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            StackPanel titleStack = new StackPanel();
-            titleStack.Children.Add(new TextBlock { Text = name, FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = TextBrush });
-            titleStack.Children.Add(new TextBlock { Text = sub, FontSize = 11, Foreground = MutedBrush, Margin = new Thickness(0, 2, 0, 0) });
+
+            Border badge = new Border
+            {
+                Width = 38,
+                Height = 38,
+                CornerRadius = new CornerRadius(11),
+                Background = new SolidColorBrush(Color.FromArgb(0x1C, glyphColor.R, glyphColor.G, glyphColor.B))
+            };
+            badge.Child = new TextBlock
+            {
+                Text = glyph,
+                FontSize = 15,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(glyphColor),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            head.Children.Add(badge);
+
+            StackPanel titleStack = new StackPanel { Margin = new Thickness(12, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center };
+            titleStack.Children.Add(new TextBlock { Text = name, FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = TextBrush });
+            titleStack.Children.Add(new TextBlock { Text = sub, FontSize = 11, Foreground = MutedBrush, Margin = new Thickness(0, 3, 0, 0) });
+            Grid.SetColumn(titleStack, 1);
             head.Children.Add(titleStack);
 
             pill = new Border
             {
                 CornerRadius = new CornerRadius(99),
-                Padding = new Thickness(9, 3, 9, 3),
+                Padding = new Thickness(10, 5, 10, 5),
                 VerticalAlignment = VerticalAlignment.Top,
-                Background = new SolidColorBrush(Color.FromArgb(0x22, TextMuted.R, TextMuted.G, TextMuted.B))
+                Background = new SolidColorBrush(Color.FromArgb(0x18, TextMuted.R, TextMuted.G, TextMuted.B))
             };
-            state = new TextBlock { Text = "检测中", FontSize = 11, Foreground = MutedBrush };
-            pill.Child = state;
-            Grid.SetColumn(pill, 1);
+            StackPanel pillContent = new StackPanel { Orientation = Orientation.Horizontal };
+            dot = new System.Windows.Shapes.Ellipse
+            {
+                Width = 7,
+                Height = 7,
+                Fill = MutedBrush,
+                Margin = new Thickness(0, 0, 7, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            state = new TextBlock { Text = "检测中", FontSize = 11, Foreground = MutedBrush, VerticalAlignment = VerticalAlignment.Center };
+            pillContent.Children.Add(dot);
+            pillContent.Children.Add(state);
+            pill.Child = pillContent;
+            Grid.SetColumn(pill, 2);
             head.Children.Add(pill);
             s.Children.Add(head);
+
+            Border divider = new Border
+            {
+                Height = 1,
+                Background = CardLineBrush,
+                Margin = new Thickness(0, 14, 0, 11)
+            };
+            s.Children.Add(divider);
 
             detail = new TextBlock
             {
                 Text = "—",
                 FontSize = 11.5,
                 Foreground = MutedBrush,
-                Margin = new Thickness(0, 10, 0, 0),
                 TextWrapping = TextWrapping.Wrap
             };
             s.Children.Add(detail);
@@ -382,20 +438,27 @@ namespace MoviePilot_V3.WpfUi
                 Background = CardBrush,
                 BorderBrush = CardLineBrush,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(14),
-                Padding = new Thickness(16, 14, 16, 14),
-                Width = 292
+                CornerRadius = new CornerRadius(16),
+                Padding = new Thickness(18, 16, 18, 16),
+                MinHeight = 138
             };
             StackPanel s = new StackPanel();
-            s.Children.Add(new TextBlock { Text = "加速与自动化", FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = TextBrush });
+            s.Children.Add(new TextBlock { Text = "加速与自动化", FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = TextBrush });
             s.Children.Add(new TextBlock
             {
-                Text = "镜像从配置文件读取，可在设置里测速后一键选择。",
+                Text = "镜像从配置读取，可在设置里测速后选择。",
                 FontSize = 11,
                 Foreground = MutedBrush,
                 TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 2, 0, 10)
+                Margin = new Thickness(0, 3, 0, 0)
             });
+            Border divider = new Border
+            {
+                Height = 1,
+                Background = CardLineBrush,
+                Margin = new Thickness(0, 14, 0, 9)
+            };
+            s.Children.Add(divider);
             s.Children.Add(InfoRow("GitHub 加速", MirrorService.DescribeGithubMirror(AppSettings.Current.GithubMirror)));
             s.Children.Add(InfoRow("Python 包源", MirrorService.DescribePackageMirror(AppSettings.Current.PypiMirror)));
             s.Children.Add(InfoRow("定时升级", AppSettings.Current.AutoUpdatePeriodic
@@ -412,7 +475,7 @@ namespace MoviePilot_V3.WpfUi
                 Background = CardBrush,
                 BorderBrush = CardLineBrush,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(14),
+                CornerRadius = new CornerRadius(16),
                 Margin = new Thickness(0, 14, 0, 0)
             };
 
@@ -420,24 +483,18 @@ namespace MoviePilot_V3.WpfUi
             g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            Grid head = new Grid { Margin = new Thickness(16, 12, 12, 8) };
+            Grid head = new Grid { Margin = new Thickness(18, 15, 14, 11) };
             head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            StackPanel title = new StackPanel { Orientation = Orientation.Horizontal };
-            title.Children.Add(new TextBlock { Text = "运行日志", FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = TextBrush });
-            title.Children.Add(new TextBlock { Text = "命令行模式与后台输出都会汇总到这里", FontSize = 11, Foreground = MutedBrush, Margin = new Thickness(10, 2, 0, 0) });
+            StackPanel title = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            title.Children.Add(new TextBlock { Text = "运行日志", FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = TextBrush });
+            title.Children.Add(new TextBlock { Text = "命令行模式与后台输出都会汇总到这里", FontSize = 11, Foreground = MutedBrush, Margin = new Thickness(10, 3, 0, 0) });
             head.Children.Add(title);
 
-            StackPanel tools = new StackPanel { Orientation = Orientation.Horizontal };
-            autoScrollBox = new CheckBox
-            {
-                Content = "自动滚动",
-                IsChecked = true,
-                Foreground = MutedBrush,
-                FontSize = 11.5,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 12, 0)
-            };
+            StackPanel tools = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            autoScrollBox = FlatCheckBox("自动滚动");
+            autoScrollBox.IsChecked = true;
+            autoScrollBox.Margin = new Thickness(0, 0, 12, 0);
             tools.Children.Add(autoScrollBox);
             tools.Children.Add(SmallButton("打开日志目录", () => OpenPath(AppConfig.LOGS_DIR)));
             tools.Children.Add(WithMargin(SmallButton("复制", CopyLog), 8, 0, 0, 0));
@@ -450,11 +507,21 @@ namespace MoviePilot_V3.WpfUi
             head.Children.Add(tools);
             g.Children.Add(head);
 
+            Border logSurface = new Border
+            {
+                Background = InsetBrush,
+                BorderBrush = B(Color.FromRgb(0x1A, 0x23, 0x30)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Margin = new Thickness(14, 0, 14, 14)
+            };
+            Grid surfaceGrid = new Grid();
+
             logList = new ListBox
             {
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
-                Padding = new Thickness(10, 0, 10, 10),
+                Padding = new Thickness(12, 10, 12, 10),
                 Foreground = TextBrush,
                 ItemsSource = logEntries,
                 ItemTemplate = BuildLogTemplate(),
@@ -463,8 +530,7 @@ namespace MoviePilot_V3.WpfUi
             VirtualizingPanel.SetIsVirtualizing(logList, true);
             VirtualizingPanel.SetVirtualizationMode(logList, VirtualizationMode.Recycling);
             ScrollViewer.SetCanContentScroll(logList, true);
-            Grid.SetRow(logList, 1);
-            g.Children.Add(logList);
+            surfaceGrid.Children.Add(logList);
 
             // 空态提示：没有日志时不至于留一大片纯黑
             logEmptyHint = new TextBlock
@@ -479,11 +545,76 @@ namespace MoviePilot_V3.WpfUi
                 MaxWidth = 420,
                 IsHitTestVisible = false
             };
-            Grid.SetRow(logEmptyHint, 1);
-            g.Children.Add(logEmptyHint);
+            surfaceGrid.Children.Add(logEmptyHint);
+
+            logSurface.Child = surfaceGrid;
+            Grid.SetRow(logSurface, 1);
+            g.Children.Add(logSurface);
 
             card.Child = g;
             return card;
+        }
+
+        private static CheckBox FlatCheckBox(string text)
+        {
+            CheckBox box = new CheckBox
+            {
+                Content = text,
+                Foreground = MutedBrush,
+                FontSize = 11.5,
+                VerticalAlignment = VerticalAlignment.Center,
+                Cursor = System.Windows.Input.Cursors.Hand
+            };
+
+            FrameworkElementFactory root = new FrameworkElementFactory(typeof(StackPanel));
+            root.SetValue(StackPanel.OrientationProperty, Orientation.Horizontal);
+            root.SetValue(System.Windows.Controls.Control.BackgroundProperty, Brushes.Transparent);
+
+            FrameworkElementFactory bullet = new FrameworkElementFactory(typeof(Border));
+            bullet.Name = "bullet";
+            bullet.SetValue(Border.WidthProperty, 16.0);
+            bullet.SetValue(Border.HeightProperty, 16.0);
+            bullet.SetValue(Border.CornerRadiusProperty, new CornerRadius(5));
+            bullet.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            bullet.SetValue(Border.BorderBrushProperty, B(Color.FromRgb(0x3A, 0x47, 0x5A)));
+            bullet.SetValue(Border.BackgroundProperty, B(Color.FromRgb(0x15, 0x1D, 0x29)));
+            bullet.SetValue(Border.VerticalAlignmentProperty, VerticalAlignment.Center);
+
+            FrameworkElementFactory check = new FrameworkElementFactory(typeof(TextBlock));
+            check.Name = "check";
+            check.SetValue(TextBlock.TextProperty, "✓");
+            check.SetValue(TextBlock.FontSizeProperty, 11.0);
+            check.SetValue(TextBlock.FontWeightProperty, FontWeights.Bold);
+            check.SetValue(TextBlock.ForegroundProperty, Brushes.White);
+            check.SetValue(TextBlock.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            check.SetValue(TextBlock.VerticalAlignmentProperty, VerticalAlignment.Center);
+            check.SetValue(UIElement.VisibilityProperty, Visibility.Collapsed);
+            bullet.AppendChild(check);
+
+            FrameworkElementFactory content = new FrameworkElementFactory(typeof(ContentPresenter));
+            content.SetValue(ContentPresenter.MarginProperty, new Thickness(8, 0, 0, 0));
+            content.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+
+            root.AppendChild(bullet);
+            root.AppendChild(content);
+
+            ControlTemplate template = new ControlTemplate(typeof(CheckBox)) { VisualTree = root };
+            Trigger checkedTrigger = new Trigger
+            {
+                Property = System.Windows.Controls.Primitives.ToggleButton.IsCheckedProperty,
+                Value = true
+            };
+            checkedTrigger.Setters.Add(new Setter(Border.BackgroundProperty, AccentBrush, "bullet"));
+            checkedTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, AccentBrush, "bullet"));
+            checkedTrigger.Setters.Add(new Setter(UIElement.VisibilityProperty, Visibility.Visible, "check"));
+            template.Triggers.Add(checkedTrigger);
+
+            Trigger hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+            hoverTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, B(Color.FromRgb(0x5B, 0x8D, 0xF2)), "bullet"));
+            template.Triggers.Add(hoverTrigger);
+
+            box.Template = template;
+            return box;
         }
 
         private static DataTemplate BuildLogTemplate()
@@ -494,7 +625,8 @@ namespace MoviePilot_V3.WpfUi
             text.SetValue(TextBlock.FontFamilyProperty, new FontFamily(MonoFont));
             text.SetValue(TextBlock.FontSizeProperty, 12.0);
             text.SetValue(TextBlock.TextWrappingProperty, TextWrapping.NoWrap);
-            text.SetValue(TextBlock.MarginProperty, new Thickness(4, 1, 4, 1));
+            text.SetValue(TextBlock.LineHeightProperty, 18.0);
+            text.SetValue(TextBlock.MarginProperty, new Thickness(8, 2, 8, 2));
             return new DataTemplate { VisualTree = text };
         }
 
@@ -507,14 +639,19 @@ namespace MoviePilot_V3.WpfUi
             style.Setters.Add(new Setter(Control.HorizontalContentAlignmentProperty, HorizontalAlignment.Stretch));
             style.Setters.Add(new Setter(Control.FocusableProperty, false));
             style.Setters.Add(new Setter(Control.TemplateProperty, BuildLogItemTemplate()));
+
+            Trigger hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+            hover.Setters.Add(new Setter(Control.BackgroundProperty, new SolidColorBrush(Color.FromArgb(0x14, Accent.R, Accent.G, Accent.B))));
+            style.Triggers.Add(hover);
             return style;
         }
 
         private static ControlTemplate BuildLogItemTemplate()
         {
             FrameworkElementFactory border = new FrameworkElementFactory(typeof(Border));
-            border.SetValue(Border.BackgroundProperty, Brushes.Transparent);
-            border.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
+            border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+            border.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
+            border.SetValue(Border.PaddingProperty, new Thickness(0));
             FrameworkElementFactory presenter = new FrameworkElementFactory(typeof(ContentPresenter));
             border.AppendChild(presenter);
             return new ControlTemplate(typeof(ListBoxItem)) { VisualTree = border };
@@ -543,11 +680,11 @@ namespace MoviePilot_V3.WpfUi
 
         private static UIElement InfoRow(string label, string value)
         {
-            Grid g = new Grid { Margin = new Thickness(4, 3, 4, 3) };
+            Grid g = new Grid { Margin = new Thickness(2, 4, 2, 4) };
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             g.Children.Add(new TextBlock { Text = label, FontSize = 11.5, Foreground = MutedBrush });
-            TextBlock v = new TextBlock { Text = value, FontSize = 11.5, Foreground = TextBrush, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 120 };
+            TextBlock v = new TextBlock { Text = value, FontSize = 11.5, Foreground = TextBrush, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 150 };
             Grid.SetColumn(v, 1);
             g.Children.Add(v);
             return g;
@@ -579,9 +716,12 @@ namespace MoviePilot_V3.WpfUi
                 Foreground = primary ? Brushes.White : TextBrush,
                 FontFamily = new FontFamily(UiFont),
                 FontSize = 12.5,
-                Padding = new Thickness(16, 7, 16, 7),
+                Padding = new Thickness(16, 8, 16, 8),
                 Cursor = System.Windows.Input.Cursors.Hand,
-                BorderThickness = new Thickness(0),
+                BorderThickness = new Thickness(1),
+                BorderBrush = primary || ghost
+                    ? Brushes.Transparent
+                    : B(Color.FromRgb(0x2A, 0x35, 0x46)),
                 SnapsToDevicePixels = true
             };
             b.Template = ButtonTemplate(primary, ghost);
@@ -593,10 +733,12 @@ namespace MoviePilot_V3.WpfUi
         {
             FrameworkElementFactory border = new FrameworkElementFactory(typeof(Border));
             border.Name = "border";
-            border.SetValue(Border.CornerRadiusProperty, new CornerRadius(9));
+            border.SetValue(Border.CornerRadiusProperty, new CornerRadius(10));
             border.SetValue(Border.BackgroundProperty, primary
                 ? (Brush)new LinearGradientBrush(Accent, Color.FromRgb(0x2F, 0x6B, 0xFF), 30)
-                : ghost ? Brushes.Transparent : B(Color.FromRgb(0x1B, 0x22, 0x30)));
+                : ghost ? Brushes.Transparent : B(Color.FromRgb(0x18, 0x21, 0x2E)));
+            border.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
+            border.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
             border.SetValue(Border.SnapsToDevicePixelsProperty, true);
             FrameworkElementFactory presenter = new FrameworkElementFactory(typeof(ContentPresenter));
             presenter.SetValue(ContentPresenter.HorizontalAlignmentProperty, new TemplateBindingExtension(Control.HorizontalContentAlignmentProperty));
@@ -608,13 +750,13 @@ namespace MoviePilot_V3.WpfUi
             Trigger hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
             hover.Setters.Add(new Setter(Border.BackgroundProperty, primary
                 ? (Brush)new LinearGradientBrush(Color.FromRgb(0x5D, 0x9C, 0xFF), Color.FromRgb(0x3C, 0x7B, 0xFF), 30)
-                : B(Color.FromRgb(0x23, 0x2D, 0x3E)), "border"));
+                : B(HoverBg), "border"));
             template.Triggers.Add(hover);
 
             Trigger pressed = new Trigger { Property = Button.IsPressedProperty, Value = true };
             pressed.Setters.Add(new Setter(Border.BackgroundProperty, primary
                 ? B(Color.FromRgb(0x2A, 0x60, 0xE8))
-                : B(Color.FromRgb(0x2C, 0x38, 0x4C)), "border"));
+                : B(Color.FromRgb(0x24, 0x30, 0x42)), "border"));
             template.Triggers.Add(pressed);
 
             Trigger disabled = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
@@ -732,9 +874,9 @@ namespace MoviePilot_V3.WpfUi
         private void ApplyStatus(List<StatusItem> status, int nginxPid, int pythonPid)
         {
             if (status == null || status.Count < 2) return;
-            ApplyCard(status[0], nginxCard, nginxState, nginxPill, nginxDetail,
+            ApplyCard(status[0], nginxCard, nginxState, nginxPill, nginxDot, nginxDetail,
                 "127.0.0.1:" + AppSettings.Current.NginxPort + (nginxPid > 0 ? "  ·  PID " + nginxPid : ""));
-            ApplyCard(status[1], pythonCard, pythonState, pythonPill, pythonDetail,
+            ApplyCard(status[1], pythonCard, pythonState, pythonPill, pythonDot, pythonDetail,
                 "127.0.0.1:" + AppSettings.Current.BackendPort + "  ·  " + AppSettings.Current.RunVersion +
                 (pythonPid > 0 ? "  ·  PID " + pythonPid : ""));
             if (footerRight != null)
@@ -745,15 +887,18 @@ namespace MoviePilot_V3.WpfUi
             }
         }
 
-        private static void ApplyCard(StatusItem item, Border card, TextBlock state, Border pill, TextBlock detail, string extra)
+        private static void ApplyCard(StatusItem item, Border card, TextBlock state, Border pill,
+            System.Windows.Shapes.Ellipse dot, TextBlock detail, string extra)
         {
             bool ok = item.Ok;
             state.Text = ok ? "运行中" : "已停止";
-            state.Foreground = ok ? GreenBrush : MutedBrush;
             Color c = ok ? Green : TextMuted;
-            pill.Background = new SolidColorBrush(Color.FromArgb(ok ? (byte)0x26 : (byte)0x18, c.R, c.G, c.B));
+            SolidColorBrush statusBrush = B(c);
+            state.Foreground = statusBrush;
+            dot.Fill = statusBrush;
+            pill.Background = new SolidColorBrush(Color.FromArgb(ok ? (byte)0x24 : (byte)0x16, c.R, c.G, c.B));
             card.BorderBrush = ok
-                ? new SolidColorBrush(Color.FromArgb(0x40, Green.R, Green.G, Green.B))
+                ? new SolidColorBrush(Color.FromArgb(0x46, Green.R, Green.G, Green.B))
                 : CardLineBrush;
             detail.Text = extra;
         }
